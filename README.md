@@ -329,7 +329,36 @@ label–tipo–label; legge tutte le relazioni), `dbms.components`. Una `CALL` p
 senza `YIELD` (`CALL db.labels() YIELD label`).
 
 **Parametri .NET**: primitivi, `string`, `DateOnly`, `TimeOnly`, `DateTime`, `DateTimeOffset`, `TimeSpan`,
-dizionari, liste/array, `JsonElement` / `JsonDocument` / `JsonNode`.
+dizionari, liste/array, `JsonElement` / `JsonDocument` / `JsonNode`, e sequenze pigre (`IEnumerable`).
+
+**Flussi in ingresso**: `UNWIND $righe AS r` su una sequenza pigra (un iteratore con `yield`, una query LINQ,
+`File.ReadLines`…) legge un elemento per volta mentre la query gira, senza raccoglierli prima in una lista. Con
+`IN TRANSACTIONS` si importano dati di qualsiasi dimensione senza tenerli in memoria:
+
+```csharp
+IEnumerable<object?> Righe()
+{
+    foreach (var riga in File.ReadLines("persone.txt"))
+        yield return new Dictionary<string, object?> { ["nome"] = riga };
+}
+
+db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } IN TRANSACTIONS OF 10000 ROWS",
+    new Dictionary<string, object?> { ["righe"] = Righe() });
+```
+
+- Su 2 milioni di nodi: ~1,15 M righe/s con un picco di 19 MB di memoria gestita, contro ~570 k righe/s e 695 MB
+  raccogliendo prima la sequenza in una lista.
+- La sequenza viene letta una volta sola e chiusa (`Dispose`) alla fine della query, anche se la query si ferma prima
+  (`LIMIT`, errore, cursore chiuso). Se è la sequenza a lanciare un'eccezione, la query viene annullata (i lotti già
+  committati da `IN TRANSACTIONS` restano).
+- Il parametro viene invece raccolto in una lista, come un valore normale, se compare anche altrove nella query, se
+  l'`UNWIND` può essere eseguito più volte (dopo un `MATCH` o un altro `UNWIND`, dentro `CALL { }`) o in una transazione
+  concorrente, che potrebbe doverlo rileggere al commit. Array, liste e altre collezioni sono sempre valori.
+- Alcune query tengono comunque tutte le righe in memoria: `ORDER BY`, `collect()`, e le barriere che separano letture e
+  scritture (`Eager` in `EXPLAIN`). Mettere le scritture dentro `CALL { … } IN TRANSACTIONS` evita le barriere.
+- Durante una scrittura gli altri scrittori aspettano anche la sorgente: se è lenta, conviene leggerla prima. La
+  sequenza non può usare la transazione che la sta leggendo, né scrivere sullo stesso database.
+- Un `IAsyncEnumerable` si passa con `.ToBlockingEnumerable()`.
 
 **LOAD CSV**:
 - legge file locali (percorso o `file:///`);

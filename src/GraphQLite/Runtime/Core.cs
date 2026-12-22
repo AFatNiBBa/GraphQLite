@@ -58,6 +58,10 @@ internal sealed class ExecContext
     public readonly StoreTx Store;
     public readonly Value[] Row;
     public readonly Value[] Params;
+    /// <summary>Lazy sequences passed as parameters, by index, read by <see cref="UnwindParamOp"/> (null when there are none).</summary>
+    public System.Collections.IEnumerable?[]? Streams;
+    /// <summary>The caller's code is running (an element of <see cref="Streams"/> is being produced): it must not use this transaction.</summary>
+    public bool Pulling;
     public readonly StatsCounter Stats = new();
     public HashSet<long>? PendingNodeDeletes;
     public readonly CancellationToken Cancellation;
@@ -217,8 +221,10 @@ internal interface IPartitionedScan
 }
 
 /// <summary>Produces exactly one (current) row. Used as the leaf of every pipeline and nested plan.</summary>
-internal sealed class StartOp : Operator
+/// <param name="once">Leaf of the main plan: opened once per query (nested plans are opened for every outer row).</param>
+internal sealed class StartOp(bool once = false) : Operator
 {
+    public bool Once => once;
     public override string Name => "Argument";
     public override Cursor Open(ExecContext ctx) => new C();
 

@@ -1120,6 +1120,71 @@ internal sealed class UnwindOp(Operator input, Eval list, int slot) : UnaryOpera
     }
 }
 
+/// <summary>
+/// UNWIND $param, run once: when the parameter is a lazy sequence its elements are pulled while the query runs, one
+/// per row, instead of being collected into a list first. Any other value behaves as in <see cref="UnwindOp"/>.
+/// </summary>
+internal sealed class UnwindParamOp(Operator input, int param, string name, int slot) : UnaryOperator(input)
+{
+    private readonly UnwindOp _list = new(input, ctx => ctx.Params[param], slot);
+
+    public override string Name => "Unwind";
+    public override string Details => "$" + name;
+    public override Cursor Open(ExecContext ctx) =>
+        ctx.Streams?[param] is { } source ? new C(Input.Open(ctx), ctx, source, slot) : _list.Open(ctx);
+
+    private sealed class C(Cursor input, ExecContext ctx, System.Collections.IEnumerable source, int slot) : Cursor
+    {
+        private System.Collections.IEnumerator? _items;
+        private bool _started;
+
+        public override bool Next()
+        {
+            if (!_started)
+            {
+                if (!input.Next()) return false;
+                _started = true;
+                ctx.OnStop(Abandon);
+            }
+            else if (_items is null) return false;
+            ctx.Cancellation.ThrowIfCancellationRequested(); // every row: the source may be slow
+            ctx.Pulling = true;
+            try
+            {
+                _items ??= source.GetEnumerator();
+                if (_items.MoveNext())
+                {
+                    ctx.Row[slot] = Value.FromObject(_items.Current);
+                    return true;
+                }
+                var done = _items;
+                _items = null;
+                (done as IDisposable)?.Dispose();
+                return false;
+            }
+            finally
+            {
+                ctx.Pulling = false;
+            }
+        }
+
+        /// <summary>The statement ended before the source did (LIMIT, an error, a cursor closed early).</summary>
+        private void Abandon()
+        {
+            var items = _items;
+            _items = null;
+            try
+            {
+                (items as IDisposable)?.Dispose();
+            }
+            catch
+            {
+                // the outcome of the statement is already decided
+            }
+        }
+    }
+}
+
 internal sealed class OptionalOp(Operator input, Operator inner, int[] nullSlots) : UnaryOperator(input)
 {
     public override string Name => "Optional";

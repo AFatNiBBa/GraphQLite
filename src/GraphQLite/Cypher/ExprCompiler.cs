@@ -30,6 +30,7 @@ internal sealed partial class Planner
             case ParamExpr p:
                 {
                     int idx = ParamIndex(p.Name);
+                    _valueParams.Add(idx);
                     return ctx => ctx.Params[idx];
                 }
             case VarExpr v:

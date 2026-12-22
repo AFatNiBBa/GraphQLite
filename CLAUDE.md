@@ -66,6 +66,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
   - chiave singola inline, `count()` da solo senza aggregatore (`_countOnly`);
   - snapshot della prima riga solo se un'espressione dopo l'aggregazione legge una variabile che non è chiave (`FreeVarsOutsideAggregates`);
   - `_keyDeps`: se le chiavi sono deterministiche (`IsRandom`) e l'input non scrive, righe consecutive con gli stessi valori negli slot letti dalle chiavi riusano il gruppo precedente senza valutare né cercare la chiave
+- Flussi in ingresso (`UnwindParamOp`): `UNWIND $p` legge un `IEnumerable` pigro (`Value.AsLazySequence`: non collezioni, dizionari, stringhe) mentre la query gira. Un flusso si legge una volta sola, quindi solo se `PlannedQuery.StreamedParams` (unico uso del parametro: `_streamUses` / `_valueParams`) e se l'operatore sotto produce al massimo una riga nel piano principale (`Planner.AtMostOneRow`, che parte da `StartOp.Once`: i piani annidati hanno uno `StartOp` non `Once`); altrimenti lista, come prima. Nelle transazioni concorrenti si materializza sempre, e il valore va nello `StatementLog` per la riesecuzione. L'enumeratore si chiude con `ExecContext.OnStop`; mentre gira il codice del chiamante (`ctx.Pulling`) la transazione rifiuta altre query, commit e rollback
 - Le pagine private (copy-on-write, overlay, recovery) si allocano con `Pages.Alloc` / `Pages.Free`, che usano un pool: mai `NativeMemory` direttamente
 
 ## Trappole (invarianti da rispettare)

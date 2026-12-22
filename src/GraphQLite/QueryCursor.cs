@@ -155,6 +155,9 @@ public sealed class QueryCursor : IDisposable
         }
     }
 
+    /// <summary>The caller's code is producing an element of a streamed parameter for this statement.</summary>
+    internal bool IsPulling => _ctx is { Pulling: true };
+
     /// <summary>Stops the parallel workers of the statement (they read its snapshot): before the transaction ends.</summary>
     internal void StopBackground() => _ctx?.StopBackground();
 
@@ -227,10 +230,10 @@ public sealed class QueryCursor : IDisposable
 }
 
 /// <summary>What a statement of a concurrent transaction returned, to verify a replay against it.</summary>
-internal sealed class StatementLog(string query, IReadOnlyDictionary<string, object?>? parameters, System.DateTime now, int seed)
+internal sealed class StatementLog(string query, Dictionary<string, object?>? parameters, System.DateTime now, int seed)
 {
     public readonly string Query = query;
-    public readonly IReadOnlyDictionary<string, object?>? Parameters = parameters;
+    public readonly Dictionary<string, object?>? Parameters = parameters;
     public readonly System.DateTime Now = now;
     public readonly int Seed = seed;
     public long Rows;

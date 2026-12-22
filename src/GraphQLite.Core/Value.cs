@@ -345,6 +345,18 @@ public readonly struct Value : IEquatable<Value>
         }
     }
 
+    /// <summary>
+    /// The lazy sequence (iterator, LINQ query, ...) that <see cref="FromObject"/> would turn into a list, or null
+    /// for anything else. Collections are not lazy: they are passed by value, converted before the query starts.
+    /// </summary>
+    internal static System.Collections.IEnumerable? AsLazySequence(object? o) => o switch
+    {
+        string or not System.Collections.IEnumerable => null, // first: every parameter of every query goes through here
+        System.Collections.ICollection or System.Text.Json.Nodes.JsonNode => null,
+        IReadOnlyDictionary<string, Value> or IDictionary<string, object?> or IReadOnlyDictionary<string, object?> => null,
+        System.Collections.IEnumerable en => en,
+    };
+
     private InvalidCastException TypeError(string expected) =>
         new($"Expected {expected} but value is {Kind}");
 

@@ -75,6 +75,7 @@ public sealed class Transaction : IDisposable
     internal QueryCursor Open(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken ct, bool ownsTransaction, StatementLog? replay)
     {
         ObjectDisposedException.ThrowIf(_finished, this);
+        ThrowIfPulling();
         _open?.Detach();
         var cached = _db.GetStatement(query);
         if (cached.IsWrite && IsReadOnly)
@@ -111,14 +112,23 @@ public sealed class Transaction : IDisposable
                 return cursor;
             }
             var pvals = new Value[plan.ParamNames.Length];
+            System.Collections.IEnumerable?[]? streams = null;
             for (int i = 0; i < pvals.Length; i++)
             {
                 var name = plan.ParamNames[i];
                 if (parameters is null || !parameters.TryGetValue(name, out var o))
                     throw new CypherSemanticException($"Expected parameter: ${name}");
+                var lazy = Value.AsLazySequence(o);
+                if (lazy != null && log is null && plan.StreamedParams[i])
+                {
+                    (streams ??= new System.Collections.IEnumerable?[pvals.Length])[i] = lazy;
+                    continue;
+                }
                 pvals[i] = Value.FromObject(o);
+                // a replay must see the same elements, and the sequence may be readable only once
+                if (lazy != null && log != null) log.Parameters![name] = pvals[i];
             }
-            var ctx = new ExecContext(Store, plan.SlotCount, pvals, _db.Options, ct);
+            var ctx = new ExecContext(Store, plan.SlotCount, pvals, _db.Options, ct) { Streams = streams };
             if (log != null)
             {
                 // a statement that may be replayed fixes its clock and random seed up front
@@ -137,6 +147,13 @@ public sealed class Transaction : IDisposable
             if (log != null) log.Failed = true;
             throw;
         }
+    }
+
+    /// <summary>A sequence streamed into a statement runs in the middle of it: it cannot use the same transaction.</summary>
+    private void ThrowIfPulling()
+    {
+        if (_open is { IsPulling: true })
+            throw new GraphQLiteException("A sequence passed as a parameter cannot use the transaction of the query that is reading it");
     }
 
     /// <summary>The statement of <paramref name="cursor"/> ended.</summary>
@@ -220,6 +237,7 @@ public sealed class Transaction : IDisposable
     private bool BeginCommit()
     {
         ObjectDisposedException.ThrowIf(_finished, this);
+        ThrowIfPulling();
         var open = _open;
         _open = null;
         open?.Dispose();
@@ -324,6 +342,7 @@ public sealed class Transaction : IDisposable
     public void Rollback()
     {
         if (_finished) return;
+        ThrowIfPulling();
         _finished = true;
         _open?.StopBackground();
         _open = null;

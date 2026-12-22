@@ -269,6 +269,8 @@ internal sealed class AggregateOp(Operator input, int[] keySlots, Eval[] keyEval
     private readonly Eval[] keyEvals = keyEvals;
     private readonly AggSpec[] aggs = aggs;
     private readonly bool snapshot = snapshot;
+    /// <summary>No grouping keys: exactly one row.</summary>
+    public bool Global => keySlots.Length == 0;
     public override string Name => keySlots.Length == 0 ? "Aggregation" : "EagerAggregation";
     public override string Details => string.Join(", ", aggs.Select(a => a.Text));
     public override Cursor Open(ExecContext ctx) => new C(this, Input.Open(ctx), ctx);

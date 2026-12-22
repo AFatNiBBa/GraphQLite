@@ -10,6 +10,8 @@ internal sealed class PlannedQuery
     public required int[] ColumnSlots;
     public required int SlotCount;
     public required string[] ParamNames;
+    /// <summary>Parameters read only by one UNWIND that runs once: a lazy sequence can be streamed (<see cref="UnwindParamOp"/>).</summary>
+    public required bool[] StreamedParams;
     public required bool IsWrite;
     public bool Explain;
 }
@@ -24,6 +26,9 @@ internal sealed partial class Planner
     private int _slots;
     private int _anon;
     private readonly Dictionary<string, int> _params = new(StringComparer.Ordinal);
+    /// <summary>Uses of each parameter by an <see cref="UnwindParamOp"/>, and parameters used by any other expression.</summary>
+    private readonly Dictionary<int, int> _streamUses = [];
+    private readonly HashSet<int> _valueParams = [];
     private bool _readsSinceBarrier;
     private bool _varExpandSinceBarrier;
     private bool _writesSinceBarrier;
@@ -102,6 +107,7 @@ internal sealed partial class Planner
             ColumnSlots = slots,
             SlotCount = _slots,
             ParamNames = names,
+            StreamedParams = Enumerable.Range(0, names.Length).Select(i => _streamUses.GetValueOrDefault(i) == 1 && !_valueParams.Contains(i)).ToArray(),
             IsWrite = _isWrite,
             Explain = q.Explain,
         };
@@ -111,7 +117,7 @@ internal sealed partial class Planner
 
     private (Operator, string[], int[]) PlanSingle(List<Clause> clauses, int[]? unionSlots, string[]? unionCols, Dictionary<string, int>? initialScope)
     {
-        Operator op = new StartOp();
+        Operator op = new StartOp(once: initialScope is null);
         var scope = initialScope is null ? new Dictionary<string, int>(StringComparer.Ordinal) : new Dictionary<string, int>(initialScope, StringComparer.Ordinal);
         _readsSinceBarrier = false;
         _varExpandSinceBarrier = false;
@@ -190,6 +196,14 @@ internal sealed partial class Planner
                 }
             case SubqueryClause sq:
                 return PlanSubquery(op, scope, sq);
+            case UnwindClause { List: ParamExpr p } u when AtMostOneRow(op):
+                {
+                    int index = ParamIndex(p.Name);
+                    _streamUses[index] = _streamUses.GetValueOrDefault(index) + 1;
+                    int slot = NewSlot();
+                    scope[u.Variable] = slot;
+                    return new UnwindParamOp(op, index, p.Name, slot);
+                }
             case UnwindClause u:
                 {
                     var list = Compile(u.List, scope);
@@ -271,6 +285,24 @@ internal sealed partial class Planner
         }
         throw new CypherSemanticException($"Unsupported clause {clause.GetType().Name}");
     }
+
+    /// <summary>True when the operator certainly runs once per query and produces at most one row.</summary>
+    private static bool AtMostOneRow(Operator op) => op switch
+    {
+        StartOp s => s.Once,
+        AggregateOp { Global: true } a => RunsOnce(a.Input),
+        ProjectionOp or FilterOp or SkipOp or LimitOp or DistinctOp or SortOp or EagerOp or CreateOp or SetOp or DeleteOp or ForeachOp =>
+            AtMostOneRow(((UnaryOperator)op).Input),
+        _ => false,
+    };
+
+    /// <summary>True when the operator belongs to the main plan, not to one opened again for every outer row.</summary>
+    private static bool RunsOnce(Operator op) => op switch
+    {
+        StartOp s => s.Once,
+        UnaryOperator u => RunsOnce(u.Input),
+        _ => false,
+    };
 
     private void MarkWrite()
     {
