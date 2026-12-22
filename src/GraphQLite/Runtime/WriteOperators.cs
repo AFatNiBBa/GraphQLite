@@ -58,6 +58,11 @@ internal sealed class CompiledSetItem(SetKind kind, Eval target, TokenRef? key, 
     public readonly TokenRef[]? Labels = labels;
     /// <summary>Keys inside the map stored in property <see cref="Key"/> (<c>SET n.a.b.c = v</c>: Key = a, SubPath = [b, c]).</summary>
     public readonly string[]? SubPath = subPath;
+    /// <summary>
+    /// Assignments (or removals, with null values) of plain properties of the same <see cref="Target"/>, applied with
+    /// one write. The planner groups them only when none reads a property assigned before it.
+    /// </summary>
+    public (TokenRef Key, Eval? Value)[]? Group { get; init; }
 }
 
 internal static class Mutations
@@ -73,7 +78,7 @@ internal static class Mutations
         {
             if (kv.Value.IsNull) continue;
             StoreTx.ValidatePropertyValue(kv.Value);
-            props.Set(ctx.Store.PropKeys.GetOrCreate(kv.Key), kv.Value);
+            props.Append(ctx.Store.PropKeys.GetOrCreate(kv.Key), kv.Value);
         }
         return props.Count == 0 ? null : props;
     }
@@ -83,6 +88,51 @@ internal static class Mutations
         if (entity.Kind == ValueKind.Node) ctx.Store.SetNodeProp(entity.EntityId, key, v);
         else ctx.Store.SetRelProp(entity.EntityId, key, v);
         ctx.Stats.PropertiesSet++;
+    }
+
+    /// <summary>Writes all the properties of an entity at once.</summary>
+    private static void ReplaceProps(ExecContext ctx, in Value entity, PropertyMap map)
+    {
+        if (entity.Kind == ValueKind.Node) ctx.Store.ReplaceNodeProps(entity.EntityId, map);
+        else ctx.Store.ReplaceRelProps(entity.EntityId, map);
+    }
+
+    /// <summary>SET n.a = x, n.b = y, ... with a single write.</summary>
+    private static void SetGroup(ExecContext ctx, in Value target, (TokenRef Key, Eval? Value)[] group)
+    {
+        var store = ctx.Store;
+        var props = PropsOf(ctx, target) ?? new PropertyMap(group.Length);
+        bool changed = false;
+        foreach (var (key, value) in group)
+        {
+            var v = value!(ctx);
+            int k = v.IsNull ? key.Resolve(store) : key.GetOrCreate(store);
+            if (k < 0) continue;
+            changed |= SetIn(props, k, v);
+            ctx.Stats.PropertiesSet++;
+        }
+        if (changed) ReplaceProps(ctx, target, props);
+    }
+
+    /// <summary>REMOVE n.a, n.b, ... with a single write.</summary>
+    private static void RemoveGroup(ExecContext ctx, in Value target, (TokenRef Key, Eval? Value)[] group)
+    {
+        if (PropsOf(ctx, target) is not { } props) return;
+        int before = props.Count;
+        foreach (var (key, _) in group)
+            if (key.Resolve(ctx.Store) is >= 0 and var k) props.Remove(k);
+        if (props.Count == before) return;
+        ctx.Stats.PropertiesSet += before - props.Count;
+        ReplaceProps(ctx, target, props);
+    }
+
+    /// <summary>Sets (or removes, when null) a property; false when there was nothing to remove.</summary>
+    private static bool SetIn(PropertyMap props, int key, in Value v)
+    {
+        if (v.IsNull) return !props.Remove(key).IsNull;
+        StoreTx.ValidatePropertyValue(v);
+        props.Set(key, v);
+        return true;
     }
 
     private static PropertyMap? PropsOf(ExecContext ctx, in Value entity) =>
@@ -106,6 +156,11 @@ internal static class Mutations
                     if (target.Kind is not (ValueKind.Node or ValueKind.Relationship))
                         throw new CypherRuntimeException($"SET requires a node or relationship, got {target.Kind}");
                     CheckEntity(ctx, target);
+                    if (item.Group is { } group)
+                    {
+                        SetGroup(ctx, target, group);
+                        break;
+                    }
                     var v = item.Value!(ctx);
                     if (item.SubPath is { Length: > 0 })
                     {
@@ -135,20 +190,26 @@ internal static class Mutations
                         ValueKind.Null => new Dictionary<string, Value>(),
                         _ => throw new CypherRuntimeException($"Expected a map, got {src.Kind}"),
                     };
-                    if (item.Kind == SetKind.ReplaceMap && PropsOf(ctx, target) is { } existing)
+                    // all the changes are applied in memory first: writing the properties once per key would be quadratic
+                    var props = PropsOf(ctx, target) ?? new PropertyMap(map.Count);
+                    bool changed = false;
+                    if (item.Kind == SetKind.ReplaceMap)
                     {
-                        foreach (var k in existing.Keys.ToArray())
-                            if (!map.ContainsKey(store.PropKeys.Name(k))) SetProp(ctx, target, k, Value.Null);
+                        foreach (var k in props.Keys.ToArray())
+                        {
+                            if (map.ContainsKey(store.PropKeys.Name(k))) continue;
+                            changed |= SetIn(props, k, Value.Null);
+                            ctx.Stats.PropertiesSet++;
+                        }
                     }
                     foreach (var kv in map)
                     {
-                        if (kv.Value.IsNull)
-                        {
-                            int k = store.PropKeys.Lookup(kv.Key);
-                            if (k >= 0) SetProp(ctx, target, k, Value.Null);
-                        }
-                        else SetProp(ctx, target, store.PropKeys.GetOrCreate(kv.Key), kv.Value);
+                        int k = kv.Value.IsNull ? store.PropKeys.Lookup(kv.Key) : store.PropKeys.GetOrCreate(kv.Key);
+                        if (k < 0) continue;
+                        changed |= SetIn(props, k, kv.Value);
+                        ctx.Stats.PropertiesSet++;
                     }
+                    if (changed) ReplaceProps(ctx, target, props);
                     break;
                 }
             case SetKind.Labels:
@@ -180,10 +241,15 @@ internal static class Mutations
         }
         if (target.Kind is not (ValueKind.Node or ValueKind.Relationship))
             throw new CypherRuntimeException($"REMOVE requires a node or relationship, got {target.Kind}");
-        int key = item.Key!.Resolve(store);
-        if (key < 0) return;
         if (target.Kind == ValueKind.Node && !store.NodeAlive(target.EntityId)) return;
         if (target.Kind == ValueKind.Relationship && !store.RelAlive(target.EntityId)) return;
+        if (item.Group is { } group)
+        {
+            RemoveGroup(ctx, target, group);
+            return;
+        }
+        int key = item.Key!.Resolve(store);
+        if (key < 0) return;
         if (item.SubPath is { Length: > 0 })
         {
             SetNested(ctx, target, item, Value.Null);

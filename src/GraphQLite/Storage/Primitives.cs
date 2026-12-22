@@ -122,6 +122,18 @@ internal sealed class PropertyMap
         return Value.Null;
     }
 
+    /// <summary>Adds a key known to be absent (no search).</summary>
+    public void Append(int key, in Value v)
+    {
+        if (_count == _keys.Length)
+        {
+            Array.Resize(ref _keys, _count * 2);
+            Array.Resize(ref _vals, _count * 2);
+        }
+        _keys[_count] = key;
+        _vals[_count++] = v;
+    }
+
     public Value Remove(int key)
     {
         int i = new ReadOnlySpan<int>(_keys, 0, _count).IndexOf(key);

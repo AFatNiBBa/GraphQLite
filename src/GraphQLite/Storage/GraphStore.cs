@@ -885,7 +885,7 @@ internal sealed unsafe class StoreTx
         for (int i = 0; i < c; i++)
         {
             int off = BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
-            m.Set(keys[i], new SpanReader(blob, off).ReadValue());
+            m.Append(keys[i], new SpanReader(blob, off).ReadValue());
         }
         return m;
     }
@@ -900,12 +900,16 @@ internal sealed unsafe class StoreTx
 
     public Dictionary<string, Value> PropsDict(long addr)
     {
-        var m = DecodeProps(addr);
-        if (m is null) return new Dictionary<string, Value>(0);
-        var d = new Dictionary<string, Value>(m.Count);
-        var keys = m.Keys;
-        var vals = m.Values;
-        for (int i = 0; i < keys.Length; i++) d[PropKeys.Name(keys[i])] = vals[i];
+        if (addr == 0) return new Dictionary<string, Value>(0);
+        var blob = BlobSpan(addr);
+        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
+        var d = new Dictionary<string, Value>(c);
+        var keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
+        for (int i = 0; i < c; i++)
+        {
+            int off = BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
+            d[PropKeys.Name(keys[i])] = new SpanReader(blob, off).ReadValue();
+        }
         return d;
     }
 
@@ -1061,7 +1065,7 @@ internal sealed unsafe class StoreTx
             foreach (var l in labels)
                 foreach (var ix in cat.ForLabel(l))
                 {
-                    if (ix.Key != key) continue;
+                    if (ix.Key != key || SameKey(old, v)) continue;
                     CheckUnique(ix, v, id);
                     w ??= new BinWriter(64);
                     IndexRemove(ix, old, id, w);
@@ -1071,6 +1075,38 @@ internal sealed unsafe class StoreTx
         long na = ReplaceProps(addr, map);
         if (na != addr) NW(id)->Props = na;
     }
+
+    /// <summary>
+    /// Replaces all the properties of a node with <paramref name="map"/>: several changes cost one write of the
+    /// properties. Values must be already validated; only the indexes of changed values are touched.
+    /// </summary>
+    public void ReplaceNodeProps(long id, PropertyMap map)
+    {
+        if (!NodeAlive(id)) throw new CypherRuntimeException($"Node {id} has been deleted");
+        var cat = Catalog;
+        if (cat.Indexes.Length > 0)
+        {
+            BinWriter? w = null;
+            foreach (var l in NodeLabels(id))
+                foreach (var ix in cat.ForLabel(l))
+                {
+                    var old = NodeProp(id, ix.Key);
+                    var v = map.Get(ix.Key);
+                    if (SameKey(old, v)) continue;
+                    CheckUnique(ix, v, id);
+                    w ??= new BinWriter(64);
+                    IndexRemove(ix, old, id, w);
+                    IndexAdd(ix, v, id, w);
+                }
+        }
+        long addr = NR(id)->Props;
+        long na = ReplaceProps(addr, map);
+        if (na != addr) NW(id)->Props = na;
+    }
+
+    /// <summary>The two values certainly have the same index entry (false when unsure: the entry is just rewritten).</summary>
+    private static bool SameKey(in Value a, in Value b) =>
+        a.Kind == b.Kind && (a.Kind is ValueKind.Null or ValueKind.Boolean or ValueKind.Integer or ValueKind.String) && ValueOps.Equivalent(a, b);
 
     public bool AddLabel(long id, int label)
     {
@@ -1312,6 +1348,15 @@ internal sealed unsafe class StoreTx
         var map = DecodeProps(addr) ?? new PropertyMap();
         var old = v.IsNull ? map.Remove(key) : map.Set(key, v);
         if (v.IsNull && old.IsNull) return;
+        long na = ReplaceProps(addr, map);
+        if (na != addr) RW(id)->Props = na;
+    }
+
+    /// <summary>Relationship counterpart of <see cref="ReplaceNodeProps"/>.</summary>
+    public void ReplaceRelProps(long id, PropertyMap map)
+    {
+        if (!RelAlive(id)) throw new CypherRuntimeException($"Relationship {id} has been deleted");
+        long addr = RR(id)->Props;
         long na = ReplaceProps(addr, map);
         if (na != addr) RW(id)->Props = na;
     }

@@ -234,11 +234,11 @@ internal sealed partial class Planner
             case SetClause sc:
                 op = BeforeWrite(op);
                 MarkWrite();
-                return new SetOp(op, sc.Items.Select(it => CompileSetItem(it, scope)).ToArray(), false);
+                return new SetOp(op, CompileSetItems(sc.Items, scope), false);
             case RemoveClause rc:
                 op = BeforeWrite(op);
                 MarkWrite();
-                return new SetOp(op, rc.Items.Select(it => CompileSetItem(it, scope)).ToArray(), true);
+                return new SetOp(op, CompileSetItems(rc.Items, scope), true);
             case DeleteClause dc:
                 {
                     op = BeforeWrite(op);
@@ -1074,10 +1074,58 @@ internal sealed partial class Planner
         _varExpandSinceBarrier = v;
         var spec = BuildCreateSpec([part], boundBefore, inner, merge: true);
         foreach (var kv in inner) scope[kv.Key] = kv.Value;
-        var onCreate = mc.OnCreate.Select(it => CompileSetItem(it, scope)).ToArray();
-        var onMatch = mc.OnMatch.Select(it => CompileSetItem(it, scope)).ToArray();
+        var onCreate = CompileSetItems(mc.OnCreate, scope);
+        var onMatch = CompileSetItems(mc.OnMatch, scope);
         return new MergeOp(op, match, spec, onCreate, onMatch);
     }
+
+    /// <summary>
+    /// Compiles the items of a SET or REMOVE. Consecutive plain properties of one variable become a single write, as
+    /// long as each value would be the same if evaluated before the previous assignments (<see cref="ReadsOnlyOther"/>).
+    /// </summary>
+    private CompiledSetItem[] CompileSetItems(List<SetItem> items, Dictionary<string, int> scope)
+    {
+        var res = new List<CompiledSetItem>(items.Count);
+        var assigned = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < items.Count;)
+        {
+            int end = i + 1;
+            if (items[i] is { Kind: SetKind.Property, Target: VarExpr target })
+            {
+                assigned.Clear();
+                assigned.Add(items[i].Key!);
+                while (end < items.Count && items[end] is { Kind: SetKind.Property, Target: VarExpr t } it && t.Name == target.Name
+                    && (it.Value is null || ReadsOnlyOther(it.Value, assigned)) && assigned.Add(it.Key!)) end++;
+            }
+            res.Add(end == i + 1
+                ? CompileSetItem(items[i], scope)
+                : new CompiledSetItem(SetKind.Property, Compile(items[i].Target, scope), null, null, null)
+                {
+                    Group = items[i..end]
+                        .Select(it => (new TokenRef(it.Key!, TokenKind.PropKey), it.Value is null ? null : Compile(it.Value, scope)))
+                        .ToArray(),
+                });
+            i = end;
+        }
+        return res.ToArray();
+    }
+
+    /// <summary>Functions of plain values: they never read the properties of an entity passed as an argument.</summary>
+    private static readonly HashSet<string> ValueFunctions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "coalesce", "toInteger", "toFloat", "toString", "toBoolean", "toUpper", "toLower", "trim", "abs", "round",
+        "date", "datetime", "localdatetime", "time", "localtime", "duration", "timestamp",
+    };
+
+    /// <summary>True when the expression certainly does not depend on the given properties, whatever entity they belong to.</summary>
+    private static bool ReadsOnlyOther(Expr e, HashSet<string> keys) => e switch
+    {
+        LiteralExpr or ParamExpr or VarExpr => true,
+        PropertyExpr p => !keys.Contains(p.Key) && ReadsOnlyOther(p.Target, keys),
+        FuncExpr f => ValueFunctions.Contains(f.Name) && f.Args.All(a => ReadsOnlyOther(a, keys)),
+        BinaryExpr or UnaryExpr or IsNullExpr or ListExpr or MapExpr or CaseExpr => e.Children.All(c => ReadsOnlyOther(c, keys)),
+        _ => false,
+    };
 
     private CompiledSetItem CompileSetItem(SetItem it, Dictionary<string, int> scope)
     {
