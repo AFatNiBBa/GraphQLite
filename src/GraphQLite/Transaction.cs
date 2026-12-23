@@ -54,6 +54,20 @@ public sealed class Transaction : IDisposable
         _exposeAfter = 0;
     }
 
+    internal bool MustWaitToExposeRows => _exposeAfter != 0;
+
+    /// <inheritdoc cref="BeforeExposingRows"/>
+    internal async ValueTask BeforeExposingRowsAsync()
+    {
+        if (_exposeAfter == 0) return;
+        await _db.Store.Pager.WaitDurableAsync(_exposeAfter).ConfigureAwait(false);
+        _exposeAfter = 0;
+    }
+
+    internal bool IsFinished => _finished;
+
+    internal void ThrowIfFinished() => ObjectDisposedException.ThrowIf(_finished, this);
+
     /// <summary>Executes a query and returns all its rows.</summary>
     public QueryResult Execute(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default)
     {
@@ -72,10 +86,59 @@ public sealed class Transaction : IDisposable
     public QueryCursor Stream(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default) =>
         Open(query, parameters, cancellationToken, ownsTransaction: false, null);
 
-    internal QueryCursor Open(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken ct, bool ownsTransaction, StatementLog? replay)
+    /// <summary>
+    /// <see cref="Execute"/> that accepts asynchronous sequences (<see cref="IAsyncEnumerable{T}"/>) as parameters:
+    /// <c>UNWIND $rows AS r</c> reads them while the query runs, without blocking the thread while they are not ready.
+    /// Everything else runs synchronously. Do not use the transaction until it completes.
+    /// </summary>
+    public async ValueTask<QueryResult> ExecuteAsync(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(_finished, this);
+        var cursor = await OpenAsync(query, parameters, cancellationToken).ConfigureAwait(false);
+        var rows = new List<Value[]>();
+        while (await cursor.NextValuesAsync().ConfigureAwait(false) is { } r) rows.Add(r);
+        if (!_autoCommit && rows.Count > 0) await BeforeExposingRowsAsync().ConfigureAwait(false);
+        return new QueryResult(cursor.ColumnSet, rows, cursor.Statistics);
+    }
+
+    /// <summary><see cref="Stream"/> with asynchronous waits, see <see cref="ExecuteAsync"/>.</summary>
+    public async ValueTask<AsyncQueryCursor> StreamAsync(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default) =>
+        new(this, await OpenAsync(query, parameters, cancellationToken).ConfigureAwait(false), ownsTransaction: false);
+
+    internal async ValueTask<QueryCursor> OpenAsync(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken ct)
+    {
+        ThrowIfFinished();
         ThrowIfPulling();
+        if (_open is { } open) await open.DetachAsync().ConfigureAwait(false);
+        if (AsyncSource.Any(parameters)) parameters = await CollectAsync(query, parameters!, ct).ConfigureAwait(false);
+        var cursor = Open(query, parameters, ct, ownsTransaction: false, null, allowAsync: true);
+        cursor.ExposesRows = false; // the callers wait asynchronously
+        return cursor;
+    }
+
+    /// <summary>Reads in advance the asynchronous sequences that the query cannot stream, replacing them with lists.</summary>
+    private async ValueTask<IReadOnlyDictionary<string, object?>> CollectAsync(string query, IReadOnlyDictionary<string, object?> parameters, CancellationToken ct)
+    {
+        var cached = _db.GetStatement(query);
+        if (cached.Ast is CreateIndexStatement or DropIndexStatement || cached.IsWrite && IsReadOnly) return parameters;
+        var plan = _db.GetPlan(cached, Store);
+        if (plan.Explain) return parameters;
+        Dictionary<string, object?>? result = null;
+        for (int i = 0; i < plan.ParamNames.Length; i++)
+        {
+            var name = plan.ParamNames[i];
+            if (_log is null && plan.StreamedParams[i] || !parameters.TryGetValue(name, out var o)) continue;
+            if (AsyncSource.From(o) is not { } source) continue;
+            (result ??= new(parameters))[name] = await source.ToListAsync(ct).ConfigureAwait(false);
+        }
+        return result ?? parameters;
+    }
+
+    internal QueryCursor Open(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken ct, bool ownsTransaction, StatementLog? replay,
+        bool allowAsync = false)
+    {
+        ThrowIfFinished();
+        ThrowIfPulling();
+        ThrowIfOpenAsync();
         _open?.Detach();
         var cached = _db.GetStatement(query);
         if (cached.IsWrite && IsReadOnly)
@@ -112,16 +175,23 @@ public sealed class Transaction : IDisposable
                 return cursor;
             }
             var pvals = new Value[plan.ParamNames.Length];
-            System.Collections.IEnumerable?[]? streams = null;
+            object?[]? streams = null;
             for (int i = 0; i < pvals.Length; i++)
             {
                 var name = plan.ParamNames[i];
                 if (parameters is null || !parameters.TryGetValue(name, out var o))
                     throw new CypherSemanticException($"Expected parameter: ${name}");
+                if (AsyncSource.From(o) is { } source)
+                {
+                    if (!allowAsync)
+                        throw new GraphQLiteException($"Parameter ${name} is an asynchronous sequence: use ExecuteAsync or StreamAsync, or pass its ToBlockingEnumerable() to block the thread");
+                    (streams ??= new object?[pvals.Length])[i] = source; // the others are already lists, see CollectAsync
+                    continue;
+                }
                 var lazy = Value.AsLazySequence(o);
                 if (lazy != null && log is null && plan.StreamedParams[i])
                 {
-                    (streams ??= new System.Collections.IEnumerable?[pvals.Length])[i] = lazy;
+                    (streams ??= new object?[pvals.Length])[i] = lazy;
                     continue;
                 }
                 pvals[i] = Value.FromObject(o);
@@ -154,6 +224,13 @@ public sealed class Transaction : IDisposable
     {
         if (_open is { IsPulling: true })
             throw new GraphQLiteException("A sequence passed as a parameter cannot use the transaction of the query that is reading it");
+    }
+
+    /// <summary>The synchronous methods cannot run an open statement to its end if it reads an asynchronous source.</summary>
+    private void ThrowIfOpenAsync()
+    {
+        if (_open is { HasAsyncSources: true })
+            throw new GraphQLiteException("A cursor over an asynchronous source is still open: dispose it, or use the asynchronous methods of the transaction");
     }
 
     /// <summary>The statement of <paramref name="cursor"/> ended.</summary>
@@ -222,6 +299,9 @@ public sealed class Transaction : IDisposable
     /// </summary>
     public async ValueTask CommitAsync()
     {
+        ThrowIfFinished();
+        ThrowIfPulling();
+        if (_open is { HasAsyncSources: true } open) await open.FinishAsync().ConfigureAwait(false);
         if (!BeginCommit()) return;
         if (_concurrent) await _db.WriterGate.WaitAsync().ConfigureAwait(false);
         long seq = CommitUnderGate(out var error);
@@ -236,8 +316,9 @@ public sealed class Transaction : IDisposable
     /// </summary>
     private bool BeginCommit()
     {
-        ObjectDisposedException.ThrowIf(_finished, this);
+        ThrowIfFinished();
         ThrowIfPulling();
+        ThrowIfOpenAsync();
         var open = _open;
         _open = null;
         open?.Dispose();

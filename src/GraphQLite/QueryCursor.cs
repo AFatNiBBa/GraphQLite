@@ -118,6 +118,7 @@ public sealed class QueryCursor : IDisposable
                 if (ExposesRows) _tx.BeforeExposingRows();
                 return r;
             }
+            if (IsWaiting) return null; // only for NextValuesAsync
             Complete();
             if (_ownsTransaction) EndOwnedTransaction(commit: true);
             return null;
@@ -126,6 +127,55 @@ public sealed class QueryCursor : IDisposable
         {
             Fail();
             throw;
+        }
+    }
+
+    /// <summary>The statement stopped to wait for an asynchronous source.</summary>
+    private bool IsWaiting => _ctx is { Waiting: not null };
+
+    /// <summary>Some row may come from an asynchronous source: only the asynchronous methods can read this cursor.</summary>
+    internal bool HasAsyncSources => _state == State.Open && _ctx?.Streams is { } s && Array.Exists(s, x => x is AsyncSource);
+
+    internal bool HasFailed => _state == State.Failed;
+
+    /// <summary>
+    /// <see cref="NextValues"/> that waits for the asynchronous sources, and for their disposal when the statement
+    /// ends. The caller takes care of the transaction and of <see cref="ExposesRows"/>.
+    /// </summary>
+    internal ValueTask<Value[]?> NextValuesAsync()
+    {
+        if (!HasAsyncSources) return ValueTask.FromResult(NextValues());
+        return Slow(this);
+
+        static async ValueTask<Value[]?> Slow(QueryCursor c)
+        {
+            try
+            {
+                while (true)
+                {
+                    if (c.NextValues() is { } row) return row;
+                    if (!c.IsWaiting) break;
+                    // an error of the source is thrown by the operator that reads it
+                    await AsyncSource.Completion(c._ctx!.Waiting!).ConfigureAwait(false);
+                    c._ctx.Waiting = null;
+                }
+            }
+            catch
+            {
+                await c.CloseSourcesAsync().ConfigureAwait(false);
+                throw;
+            }
+            await c.CloseSourcesAsync().ConfigureAwait(false);
+            return null;
+        }
+    }
+
+    private async ValueTask CloseSourcesAsync()
+    {
+        if (_ctx?.Streams is not { } streams) return;
+        foreach (var s in streams)
+        {
+            if (s is AsyncSource source) await AsyncSource.Completion(source.CloseAsync()).ConfigureAwait(false);
         }
     }
 
@@ -156,7 +206,7 @@ public sealed class QueryCursor : IDisposable
     }
 
     /// <summary>The caller's code is producing an element of a streamed parameter for this statement.</summary>
-    internal bool IsPulling => _ctx is { Pulling: true };
+    internal bool IsPulling => _ctx is { Pulling: true } or { Waiting: not null };
 
     /// <summary>Stops the parallel workers of the statement (they read its snapshot): before the transaction ends.</summary>
     internal void StopBackground() => _ctx?.StopBackground();
@@ -195,6 +245,46 @@ public sealed class QueryCursor : IDisposable
             _pendingError = ex;
         }
         _buffer = buffer;
+    }
+
+    /// <inheritdoc cref="Detach"/>
+    internal async ValueTask DetachAsync()
+    {
+        if (!HasAsyncSources)
+        {
+            Detach();
+            return;
+        }
+        var buffer = new Queue<Value[]>();
+        try
+        {
+            while (await NextValuesAsync().ConfigureAwait(false) is { } r) buffer.Enqueue(r);
+        }
+        catch (Exception ex)
+        {
+            _pendingError = ex;
+        }
+        _buffer = buffer;
+    }
+
+    /// <summary><see cref="Dispose"/> that waits for the asynchronous sources (the transaction is left to the caller).</summary>
+    internal async ValueTask FinishAsync()
+    {
+        if (_state == State.Open && _isWrite)
+        {
+            try
+            {
+                while (await NextValuesAsync().ConfigureAwait(false) != null) { }
+            }
+            catch
+            {
+                // the statement was rolled back; the caller did not read it
+            }
+        }
+        bool failed = HasFailed;
+        Dispose();
+        if (failed) _state = State.Failed;
+        await CloseSourcesAsync().ConfigureAwait(false);
     }
 
     /// <summary>Stops a read query, finishes an updating one, and ends the transaction it owns.</summary>

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using GraphQLite.Cypher;
+using GraphQLite.Runtime;
 using GraphQLite.Storage;
 
 namespace GraphQLite;
@@ -104,7 +105,7 @@ public sealed class GraphDatabase : IDisposable
     /// <summary>
     /// <see cref="BeginTransaction"/> that waits for the other writers without blocking the thread: with many
     /// concurrent writers (e.g. a web application) blocked threads could starve the thread pool. Commit it with
-    /// <see cref="Transaction.CommitAsync"/>; its queries run synchronously.
+    /// <see cref="Transaction.CommitAsync"/>.
     /// </summary>
     public async ValueTask<Transaction> BeginTransactionAsync(CancellationToken cancellationToken = default)
     {
@@ -188,20 +189,29 @@ public sealed class GraphDatabase : IDisposable
 
     /// <summary>
     /// <see cref="Execute"/> that does not block the thread while an updating query waits for the other writers and,
-    /// with <see cref="SyncMode.Full"/>, for the fsync of its commit. The query itself runs synchronously (it is CPU
-    /// work on memory-mapped files), and read-only queries complete synchronously: they never wait for anybody.
+    /// with <see cref="SyncMode.Full"/>, for the fsync of its commit, nor while a query waits for an asynchronous
+    /// sequence (<see cref="IAsyncEnumerable{T}"/>) passed as a parameter. The query itself runs synchronously (it is CPU
+    /// work on memory-mapped files): a read-only query without such a parameter never waits, and completes synchronously.
     /// </summary>
     public ValueTask<QueryResult> ExecuteAsync(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default) =>
         GetStatement(query).IsWrite
             ? ExecuteWriteAsync(query, parameters, cancellationToken)
-            : ValueTask.FromResult(Execute(query, parameters, cancellationToken));
+            : AsyncSource.Any(parameters)
+                ? ExecuteReadAsync(query, parameters, cancellationToken)
+                : ValueTask.FromResult(Execute(query, parameters, cancellationToken));
+
+    private async ValueTask<QueryResult> ExecuteReadAsync(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken cancellationToken)
+    {
+        using var tx = BeginReadTransaction();
+        return await tx.ExecuteAsync(query, parameters, cancellationToken).ConfigureAwait(false);
+    }
 
     private async ValueTask<QueryResult> ExecuteWriteAsync(string query, IReadOnlyDictionary<string, object?>? parameters, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         await WriterGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         using var tx = StartWrite(autoCommit: true);
-        var result = tx.Execute(query, parameters, cancellationToken);
+        var result = await tx.ExecuteAsync(query, parameters, cancellationToken).ConfigureAwait(false);
         await tx.CommitAsync().ConfigureAwait(false);
         return result;
     }
@@ -225,6 +235,31 @@ public sealed class GraphDatabase : IDisposable
         try
         {
             return tx.Open(query, parameters, cancellationToken, ownsTransaction: true, null);
+        }
+        catch
+        {
+            tx.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="Stream"/> with asynchronous waits: for the other writers, for the asynchronous sequences passed as
+    /// parameters and for the commit.
+    /// </summary>
+    public async ValueTask<AsyncQueryCursor> StreamAsync(string query, IReadOnlyDictionary<string, object?>? parameters = null, CancellationToken cancellationToken = default)
+    {
+        Transaction tx;
+        if (GetStatement(query).IsWrite)
+        {
+            ThrowIfDisposed();
+            await WriterGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            tx = StartWrite(autoCommit: true);
+        }
+        else tx = BeginReadTransaction();
+        try
+        {
+            return new AsyncQueryCursor(tx, await tx.OpenAsync(query, parameters, cancellationToken).ConfigureAwait(false), ownsTransaction: true);
         }
         catch
         {

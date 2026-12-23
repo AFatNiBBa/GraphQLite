@@ -1131,7 +1131,45 @@ internal sealed class UnwindParamOp(Operator input, int param, string name, int 
     public override string Name => "Unwind";
     public override string Details => "$" + name;
     public override Cursor Open(ExecContext ctx) =>
-        ctx.Streams?[param] is { } source ? new C(Input.Open(ctx), ctx, source, slot) : _list.Open(ctx);
+        ctx.Streams?[param] switch
+        {
+            null => _list.Open(ctx),
+            AsyncSource source => new AsyncC(Input.Open(ctx), ctx, source, slot),
+            var source => new C(Input.Open(ctx), ctx, (System.Collections.IEnumerable)source, slot),
+        };
+
+    private sealed class AsyncC(Cursor input, ExecContext ctx, AsyncSource source, int slot) : Cursor
+    {
+        private bool _started, _done;
+
+        public override bool Next()
+        {
+            if (_done) return false;
+            if (!_started)
+            {
+                if (!input.Next()) return false;
+                _started = true;
+                ctx.OnStop(() => source.CloseAsync()); // awaited by the asynchronous caller
+            }
+            ctx.Cancellation.ThrowIfCancellationRequested();
+            ctx.Pulling = true;
+            try
+            {
+                var moved = source.Poll(ctx, out var value);
+                if (moved == true)
+                {
+                    ctx.Row[slot] = value;
+                    return true;
+                }
+                _done = moved == false;
+                return false;
+            }
+            finally
+            {
+                ctx.Pulling = false;
+            }
+        }
+    }
 
     private sealed class C(Cursor input, ExecContext ctx, System.Collections.IEnumerable source, int slot) : Cursor
     {
@@ -1367,15 +1405,17 @@ internal sealed class EagerOp(Operator input) : UnaryOperator(input)
 
     private sealed class C(Cursor input, ExecContext ctx) : Cursor
     {
-        private List<Value[]>? _rows;
+        private readonly List<Value[]> _rows = [];
+        private bool _complete;
         private int _pos;
 
         public override bool Next()
         {
-            if (_rows is null)
+            if (!_complete)
             {
-                _rows = new List<Value[]>();
                 while (input.Next()) _rows.Add(RowOps.Snapshot(ctx.Row));
+                if (ctx.Waiting != null) return false;
+                _complete = true;
             }
             if (_pos >= _rows.Count) return false;
             RowOps.Restore(_rows[_pos], ctx.Row);
@@ -1420,24 +1460,40 @@ internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : Unar
     public override string Name => limit is null ? "Sort" : "Top";
     public override Cursor Open(ExecContext ctx) => new C(this, ctx);
 
-    /// <summary>The rows of <paramref name="input"/> in order, the first <paramref name="n"/> only when n is not negative.</summary>
-    private (Value[] Keys, Value[] Row, int Seq)[] Collect(Cursor input, ExecContext ctx, long n, SortComparer cmp)
+    /// <summary>Rows collected so far, when the input has to wait (<see cref="ExecContext.Waiting"/>).</summary>
+    private sealed class Partial
     {
-        int seq = 0;
+        public List<(Value[], Value[], int)>? List;
+        public PriorityQueue<(Value[] Keys, Value[] Row, int Seq), (Value[] Keys, Value[] Row, int Seq)>? Heap;
+        public int Seq;
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="input"/> in order, the first <paramref name="n"/> only when n is not negative. Null
+    /// when the input has to wait: the next call with the same <paramref name="part"/> goes on.
+    /// </summary>
+    private (Value[] Keys, Value[] Row, int Seq)[]? Collect(Cursor input, ExecContext ctx, long n, SortComparer cmp, Partial part)
+    {
+        int seq = part.Seq;
         if (n < 0)
         {
-            var list = new List<(Value[], Value[], int)>();
+            var list = part.List ??= [];
             while (input.Next())
             {
                 var k = new Value[keys.Length];
                 for (int i = 0; i < k.Length; i++) k[i] = keys[i].Eval(ctx);
                 list.Add((k, RowOps.Snapshot(ctx.Row), seq++));
             }
+            if (ctx.Waiting != null)
+            {
+                part.Seq = seq;
+                return null;
+            }
             var all = list.ToArray();
             Array.Sort(all, cmp);
             return all;
         }
-        var heap = new PriorityQueue<(Value[] Keys, Value[] Row, int Seq), (Value[] Keys, Value[] Row, int Seq)>(
+        var heap = part.Heap ??= new(
             Comparer<(Value[], Value[], int)>.Create((a, b) => cmp.Compare(b, a)));
         // the keys of a row go into a reused array, copied only when the row enters the heap
         var probe = new Value[keys.Length];
@@ -1454,6 +1510,11 @@ internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : Unar
                 else heap.EnqueueDequeue(cand, cand);
             }
         }
+        if (ctx.Waiting != null)
+        {
+            part.Seq = seq;
+            return null;
+        }
         var top = new (Value[], Value[], int)[heap.Count];
         for (int i = top.Length - 1; i >= 0; i--) top[i] = heap.Dequeue();
         return top;
@@ -1469,7 +1530,7 @@ internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : Unar
         Partitioning.For(count, workers, i =>
         {
             var w = ctx.ForPartition(_leaf!, i * size, (i + 1) * size);
-            parts[i] = Collect(Input.Open(w), w, n, cmp);
+            parts[i] = Collect(Input.Open(w), w, n, cmp, new Partial())!; // a scan never waits
         });
         long total = 0;
         foreach (var p in parts) total += p.Length;
@@ -1498,6 +1559,8 @@ internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : Unar
     private sealed class C(SortOp op, ExecContext ctx) : Cursor
     {
         private (Value[] Keys, Value[] Row, int Seq)[]? _rows;
+        private Cursor? _input;
+        private readonly Partial _part = new();
         private int _pos;
 
         public override bool Next()
@@ -1507,7 +1570,10 @@ internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : Unar
                 var cmp = new SortComparer(op.keys);
                 long n = op.limit is null ? -1 : LimitOp.EvalCount(ctx, op.limit, "LIMIT");
                 int workers = Partitioning.Workers(ctx, op._leaf);
-                _rows = workers > 1 ? op.CollectParallel(ctx, workers, n, cmp) : op.Collect(op.Input.Open(ctx), ctx, n, cmp);
+                _rows = workers > 1
+                    ? op.CollectParallel(ctx, workers, n, cmp)
+                    : op.Collect(_input ??= op.Input.Open(ctx), ctx, n, cmp, _part);
+                if (_rows is null) return false;
             }
             if (_pos >= _rows.Length) return false;
             RowOps.Restore(_rows[_pos].Row, ctx.Row);
@@ -1546,6 +1612,7 @@ internal sealed class UnionOp(Operator[] branches, int[] columnSlots, bool disti
                     if (_seen.Add(key)) return true;
                     continue;
                 }
+                if (ctx.Waiting != null) return false;
                 if (++_branch >= op.branches.Length) return false;
                 _cur = op.branches[_branch].Open(ctx);
             }

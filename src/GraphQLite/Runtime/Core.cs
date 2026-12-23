@@ -58,8 +58,17 @@ internal sealed class ExecContext
     public readonly StoreTx Store;
     public readonly Value[] Row;
     public readonly Value[] Params;
-    /// <summary>Lazy sequences passed as parameters, by index, read by <see cref="UnwindParamOp"/> (null when there are none).</summary>
-    public System.Collections.IEnumerable?[]? Streams;
+    /// <summary>
+    /// Lazy sequences passed as parameters, by index, read by <see cref="UnwindParamOp"/>: IEnumerable or
+    /// <see cref="AsyncSource"/> (null when there are none).
+    /// </summary>
+    public object?[]? Streams;
+    /// <summary>
+    /// Set when Next() returned false because an <see cref="AsyncSource"/> has no element ready, not because the rows
+    /// are over: an operator must keep its state, so that calling Next() again goes on. Those that do something at the
+    /// end of their input must check it first. Always null in a synchronous execution.
+    /// </summary>
+    public Task? Waiting;
     /// <summary>The caller's code is running (an element of <see cref="Streams"/> is being produced): it must not use this transaction.</summary>
     public bool Pulling;
     public readonly StatsCounter Stats = new();

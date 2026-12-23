@@ -100,12 +100,13 @@ Un database è una **directory**:
   stessa transazione mette da parte le righe non ancora lette; chiudere il cursore prima della fine ferma una lettura,
   mentre una query di scrittura viene comunque completata. Con `db.Stream` una query di scrittura tiene il turno di
   scrittura finché il cursore non viene chiuso.
-- **Metodi async per le scritture**: `db.ExecuteAsync`, `db.BeginTransactionAsync` e `tx.CommitAsync` aspettano il
+- **Metodi async**: `db.ExecuteAsync`, `db.BeginTransactionAsync` e `tx.CommitAsync` aspettano il
   turno degli altri scrittori e, con `SyncMode.Full`, il fsync del commit **senza bloccare un thread**: con tanti
   scrittori concorrenti (per esempio un'applicazione ASP.NET) i thread fermi in attesa non esauriscono il thread pool.
   Con molti commit in attesa dello stesso fsync, è occupato solo il thread che lo esegue. Le query invece girano in
   modo sincrono, perché sono lavoro di CPU su file mappati in memoria: per questo non esistono versioni async delle
-  letture, e `ExecuteAsync` di una query di sola lettura completa subito.
+  letture, e `ExecuteAsync` di una query di sola lettura completa subito, a meno che non legga una sorgente asincrona (vedi
+  *Flussi in ingresso*).
 - Il **checkpoint** (automatico oltre `CheckpointThresholdBytes`, 256 MB, oppure con `db.Checkpoint()`) copia le versioni più
   recenti nei file mappati, li sincronizza su disco e tronca il WAL. Esclude i lettori solo per il tempo della copia in
   memoria.
@@ -358,7 +359,26 @@ db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } I
   scritture (`Eager` in `EXPLAIN`). Mettere le scritture dentro `CALL { … } IN TRANSACTIONS` evita le barriere.
 - Durante una scrittura gli altri scrittori aspettano anche la sorgente: se è lenta, conviene leggerla prima. La
   sequenza non può usare la transazione che la sta leggendo, né scrivere sullo stesso database.
-- Un `IAsyncEnumerable` si passa con `.ToBlockingEnumerable()`.
+- **Sorgenti asincrone:** `ExecuteAsync` e `StreamAsync` (del database o di una transazione) accettano direttamente un
+  `IAsyncEnumerable`: mentre la prossima riga non è pronta la query si ferma senza occupare un thread, poi riprende. Il
+  `CancellationToken` della query arriva anche alla sorgente. I metodi sincroni lo rifiutano: per bloccare il thread
+  di proposito si passa `.ToBlockingEnumerable()`.
+- **Lettura su un altro thread:** con `["righe"] = Righe().ReadAhead()` la sorgente (sincrona o asincrona) viene letta
+  e convertita su un altro thread mentre la query scrive le righe precedenti. Conviene quando produrre una riga costa
+  (parsing di un file, lettura da un altro database): su 617.740 righe da ~60 valori l'import passa da 9,5 a 7,0 s
+  (mediana di 3 giri). Restituisce un `IAsyncEnumerable`, quindi si usa con `ExecuteAsync`.
+  - Il buffer è piccolo (poche centinaia di righe) e la sorgente viene sempre chiusa prima che la query finisca. Può
+    però leggere qualche riga in più di quelle usate, per esempio con `LIMIT`.
+  - Una sorgente sincrona consegna le righe a gruppi di 64: per un flusso lento, da vedere riga per riga, passarla
+    senza `ReadAhead`.
+
+```csharp
+await db.ExecuteAsync("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } IN TRANSACTIONS OF 10000 ROWS",
+    new Dictionary<string, object?> { ["righe"] = Righe().ReadAhead() });
+
+await using var cursore = await db.StreamAsync("UNWIND $righe AS r RETURN r.nome", parametri);
+await foreach (var record in cursore) Console.WriteLine(record[0]);
+```
 
 **LOAD CSV**:
 - legge file locali (percorso o `file:///`);

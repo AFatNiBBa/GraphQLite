@@ -385,9 +385,10 @@ internal sealed class AggregateOp(Operator input, int[] keySlots, Eval[] keyEval
     }
 
     /// <param name="capacity">Expected number of groups.</param>
-    private Partial Aggregate(Cursor input, ExecContext ctx, int capacity = 0)
+    /// <param name="part">Result of a call whose input had to wait (<see cref="ExecContext.Waiting"/>), to go on from.</param>
+    private Partial Aggregate(Cursor input, ExecContext ctx, int capacity = 0, Partial? part = null)
     {
-        var part = new Partial();
+        part ??= new Partial();
         int nk = keyEvals.Length;
         var probe = new Group { Keys = nk > 1 ? new Value[nk] : null };
         if (nk == 0)
@@ -399,7 +400,7 @@ internal sealed class AggregateOp(Operator input, int[] keySlots, Eval[] keyEval
             }
             return part;
         }
-        var groups = part.Groups = new HashSet<Group>(capacity, KeyComparer.Instance);
+        var groups = part.Groups ??= new HashSet<Group>(capacity, KeyComparer.Instance);
         var deps = _keyDeps;
         var last = deps is null ? null : new Value[deps.Length];
         Group? lastGroup = null;
@@ -483,19 +484,27 @@ internal sealed class AggregateOp(Operator input, int[] keySlots, Eval[] keyEval
     private sealed class C(AggregateOp op, Cursor input, ExecContext ctx) : Cursor
     {
         private IEnumerator<Group>? _out;
+        private Partial? _part;
 
-        private void Run()
+        /// <summary>False when the input has to wait.</summary>
+        private bool Run()
         {
             int workers = Partitioning.Workers(ctx, op._parallelLeaf);
-            var part = workers > 1 ? op.AggregateParallel(ctx, workers) : op.Aggregate(input, ctx);
+            var part = workers > 1 ? op.AggregateParallel(ctx, workers) : op.Aggregate(input, ctx, part: _part);
+            if (ctx.Waiting != null)
+            {
+                _part = part;
+                return false;
+            }
             _out = op.keyEvals.Length == 0
                 ? Enumerable.Repeat(part.Single ?? op.NewGroup(new Group(), ctx), 1).GetEnumerator()
                 : part.Groups!.GetEnumerator();
+            return true;
         }
 
         public override bool Next()
         {
-            if (_out is null) Run();
+            if (_out is null && !Run()) return false;
             if (!_out!.MoveNext()) return false;
             var g = _out.Current;
             var row = ctx.Row;
