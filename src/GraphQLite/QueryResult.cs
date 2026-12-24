@@ -92,9 +92,21 @@ public sealed class Record : IReadOnlyDictionary<string, Value>
             var t when t == typeof(GraphPath) => v.AsPath(),
             var t when t == typeof(IReadOnlyList<Value>) => v.AsList(),
             var t when t == typeof(IReadOnlyDictionary<string, Value>) => v.AsMap(),
+            var t when (Nullable.GetUnderlyingType(t) ?? t) is { IsEnum: true } e => ToEnum(e, v),
             _ => v.ToObject(),
         };
         return (T)o!;
+    }
+
+    /// <summary>An enum from its number (how parameters are converted) or from the name of a member.</summary>
+    private static object ToEnum(Type type, Value v)
+    {
+        if (v.Kind == ValueKind.String) return Enum.Parse(type, v.AsString());
+        long number = v.AsInt64();
+        var result = Enum.ToObject(type, number);
+        // ToObject drops the bits that do not fit in the underlying type
+        if (((IConvertible)result).ToInt64(null) != number) throw new OverflowException($"{number} is out of range for {type.Name}");
+        return result;
     }
 
     public bool ContainsKey(string key) => _owner.IndexOf(key) >= 0;

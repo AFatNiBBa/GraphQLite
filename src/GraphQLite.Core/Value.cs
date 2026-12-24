@@ -305,7 +305,7 @@ public readonly struct Value : IEquatable<Value>
             case System.Text.Json.JsonElement je: return Json.FromElement(je);
             case System.Text.Json.JsonDocument jd: return Json.FromElement(jd.RootElement);
             case System.Text.Json.Nodes.JsonNode jn: return Json.Parse(jn.ToJsonString());
-            case Enum e: return FromString(e.ToString());
+            case Enum e: return FromInt(((IConvertible)e).ToInt64(null)); // like ulong, out of range values throw
             case Node n: return FromNode(n);
             case Relationship r: return FromRel(r);
             case GraphPath p: return FromPath(p);

@@ -330,7 +330,8 @@ label–tipo–label; legge tutte le relazioni), `dbms.components`. Una `CALL` p
 senza `YIELD` (`CALL db.labels() YIELD label`).
 
 **Parametri .NET**: primitivi, `string`, `DateOnly`, `TimeOnly`, `DateTime`, `DateTimeOffset`, `TimeSpan`,
-dizionari, liste/array, `JsonElement` / `JsonDocument` / `JsonNode`, e sequenze pigre (`IEnumerable`).
+dizionari, liste/array, `JsonElement` / `JsonDocument` / `JsonNode`, e sequenze pigre (`IEnumerable`). Gli `enum`
+diventano il loro numero; `Get<MioEnum>()` li rilegge sia dal numero sia dal nome di un membro.
 
 **Flussi in ingresso**: `UNWIND $righe AS r` su una sequenza pigra (un iteratore con `yield`, una query LINQ,
 `File.ReadLines`…) legge un elemento per volta mentre la query gira, senza raccoglierli prima in una lista. Con

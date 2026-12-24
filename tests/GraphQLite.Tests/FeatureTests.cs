@@ -391,4 +391,30 @@ public class FeatureTests : IDisposable
             .ToList();
         Assert.Equal([("Dev", "LIVES_IN", "City"), ("Person", "KNOWS", "Person"), ("Person", "LIVES_IN", "City")], rels);
     }
+
+    private enum Status { Off, On = 5, Lost = -1 }
+    private enum Small : byte { A = 1 }
+    private enum Huge : ulong { Max = ulong.MaxValue }
+
+    [Fact]
+    public void Enums_Are_Numbers_And_Are_Read_Back_From_Numbers_Or_Names()
+    {
+        Q("CREATE (:S {one: $one, many: $many, small: $small})",
+            new() { ["one"] = Status.On, ["many"] = new[] { Status.Off, Status.Lost }, ["small"] = Small.A });
+        var row = Q("MATCH (s:S) WHERE s.one > 4 RETURN s.one AS one, s.many[1] AS lost, s.small AS small, 'On' AS name, null AS none, 257 AS big, 7 AS unnamed").Single();
+        Assert.Equal(ValueKind.Integer, row["one"].Kind);
+        Assert.Equal(5, row.Get<int>("one"));
+        Assert.Equal(Status.On, row.Get<Status>("one"));
+        Assert.Equal(Status.On, row.Get<Status?>("one"));
+        Assert.Equal(Status.Lost, row.Get<Status>("lost"));
+        Assert.Equal(Small.A, row.Get<Small>("small"));
+        Assert.Equal(Status.On, row.Get<Status>("name"));
+        Assert.Equal((Status)7, row.Get<Status>("unnamed")); // as a cast
+        Assert.Null(row.Get<Status?>("none"));
+        Assert.Throws<InvalidCastException>(() => row.Get<Status>("none"));
+        Assert.Throws<OverflowException>(() => row.Get<Small>("big"));
+        Assert.Throws<ArgumentException>(() => row.Get<Small>("name"));
+        Assert.Throws<OverflowException>(() => Q("RETURN $p", new() { ["p"] = Huge.Max }));
+        Assert.Equal(Status.On, _db.ExecuteScalar<Status>("RETURN $p", new Dictionary<string, object?> { ["p"] = Status.On }));
+    }
 }

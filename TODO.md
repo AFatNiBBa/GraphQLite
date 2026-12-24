@@ -24,6 +24,13 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - prima di iniziare servono test che simulino il blackout in ogni punto della sequenza.
 - **Scritture.** Restano su un solo thread (scrittore esclusivo). Un'eventuale parallelizzazione riguarderebbe solo la parte di lettura che precede una barriera `Eager`, calcolata in parallelo e poi applicata in sequenza.
 
+## Funzionalità
+
+- **Label e tipi di relazione dinamici**, come in Neo4j 5.26: `CREATE (n:$($label))`, `MATCH (n:$any($labels))` / `$all(...)`, `-[r:$($tipo)]->`, `SET n:$($label)`, `REMOVE n:$($label)`. Dentro le parentesi va qualsiasi espressione (stringa o lista di stringhe). Oggi bisogna comporre il testo della query: rischio di injection, e un piano da compilare e tenere in cache per ogni label.
+  - Scritture (`CREATE`, `MERGE`, `SET`, `REMOVE`) abbastanza dirette: il token si risolve per riga.
+  - `MATCH` è più delicato: il planner sceglie scan e indici dalla label, qui nota solo all'esecuzione. Partire da uno scan sulla label risolta all'esecuzione, gli indici dopo.
+  - Prima di iniziare verificare sintassi e semantica (null, lista vuota) sulla documentazione di Neo4j.
+
 ## Non da fare (già valutate)
 
 - Async oltre alle attese delle scritture e delle sorgenti asincrone (già fatte: `ExecuteAsync`, `StreamAsync`, `BeginTransactionAsync`, `CommitAsync`): letture, `Cursor.Next`, operatori restano sincroni. Il lavoro è CPU-bound su file mappati, i page fault non sono "awaitabili" e una macchina a stati per riga rallenterebbe il percorso caldo (anche Microsoft.Data.Sqlite ha `*Async` solo di facciata).
