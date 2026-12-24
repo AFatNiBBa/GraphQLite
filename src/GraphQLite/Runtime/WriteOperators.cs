@@ -4,8 +4,9 @@ using GraphQLite.Storage;
 namespace GraphQLite.Runtime;
 
 internal delegate PropertyMap? PropsBuilder(ExecContext ctx);
-internal sealed record CreateNodeSpec(int Slot, TokenRef[] Labels, PropsBuilder? Props);
-internal sealed record CreateRelSpec(int Slot, int FromSlot, int ToSlot, TokenRef Type, PropsBuilder? Props);
+internal sealed record CreateNodeSpec(int Slot, TokenRef[] Labels, DynamicTokens[] Dynamic, PropsBuilder? Props);
+/// <summary>Either <c>Type</c> or <c>Dynamic</c> is null.</summary>
+internal sealed record CreateRelSpec(int Slot, int FromSlot, int ToSlot, TokenRef? Type, DynamicTokens? Dynamic, PropsBuilder? Props);
 internal sealed record PathSpec(int PathSlot, int[] NodeSlots, int[] RelSlots);
 
 internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, PathSpec[] paths)
@@ -26,6 +27,7 @@ internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, P
                 labels = new int[n.Labels.Length];
                 for (int i = 0; i < labels.Length; i++) labels[i] = n.Labels[i].GetOrCreate(store);
             }
+            foreach (var d in n.Dynamic) labels = [.. labels ?? [], .. d.Resolve(ctx, create: true)];
             var props = n.Props?.Invoke(ctx);
             long id = store.CreateNode(labels, props);
             ctx.Stats.NodesCreated++;
@@ -40,7 +42,7 @@ internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, P
             if (a.Kind != ValueKind.Node || b.Kind != ValueKind.Node)
                 throw new CypherRuntimeException("Failed to create relationship: endpoint node is null");
             var props = r.Props?.Invoke(ctx);
-            long id = store.CreateRel(a.EntityId, b.EntityId, r.Type.GetOrCreate(store), props);
+            long id = store.CreateRel(a.EntityId, b.EntityId, r.Type?.GetOrCreate(store) ?? r.Dynamic!.SingleType(ctx), props);
             ctx.Stats.RelationshipsCreated++;
             ctx.Stats.PropertiesSet += props?.Count ?? 0;
             row[r.Slot] = Value.FromRelId(id);
@@ -63,6 +65,7 @@ internal sealed class CompiledSetItem(SetKind kind, Eval target, TokenRef? key, 
     /// one write. The planner groups them only when none reads a property assigned before it.
     /// </summary>
     public (TokenRef Key, Eval? Value)[]? Group { get; init; }
+    public DynamicTokens[] DynamicLabels { get; init; } = [];
 }
 
 internal static class Mutations
@@ -216,8 +219,13 @@ internal static class Mutations
                 {
                     if (target.Kind != ValueKind.Node) throw new CypherRuntimeException("Labels can only be set on nodes");
                     CheckEntity(ctx, target);
+                    // evaluated before the changes: they may read the labels of the node
+                    var dynamic = Array.ConvertAll(item.DynamicLabels, d => d.Resolve(ctx, create: true));
                     foreach (var l in item.Labels!)
                         if (store.AddLabel(target.EntityId, l.GetOrCreate(store))) ctx.Stats.LabelsAdded++;
+                    foreach (var ids in dynamic)
+                        foreach (int id in ids)
+                            if (store.AddLabel(target.EntityId, id)) ctx.Stats.LabelsAdded++;
                     break;
                 }
         }
@@ -232,9 +240,13 @@ internal static class Mutations
         {
             if (target.Kind != ValueKind.Node) throw new CypherRuntimeException("Labels can only be removed from nodes");
             if (!store.NodeAlive(target.EntityId)) return;
-            foreach (var l in item.Labels!)
+            var dynamic = Array.ConvertAll(item.DynamicLabels, d => d.Resolve(ctx));
+            foreach (var l in item.Labels!) Remove(l.Resolve(store));
+            foreach (var ids in dynamic)
+                foreach (int id in ids) Remove(id);
+
+            void Remove(int id)
             {
-                int id = l.Resolve(store);
                 if (id >= 0 && store.RemoveLabel(target.EntityId, id)) ctx.Stats.LabelsRemoved++;
             }
             return;

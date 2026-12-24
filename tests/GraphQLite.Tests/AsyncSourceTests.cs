@@ -94,6 +94,10 @@ public class AsyncSourceTests : IDisposable
     [InlineData("UNWIND $rows AS r FOREACH (k IN range(0, r) | CREATE (:X {i: k}))")]
     [InlineData("UNWIND $rows AS r MATCH (p:P) WHERE p.g = r CREATE (:P {g: r})")]
     [InlineData("UNWIND $rows AS r CALL { WITH r CREATE (:X {i: r}) } IN TRANSACTIONS OF 5 ROWS")]
+    [InlineData("UNWIND $rows AS r MATCH (p:$('P') {id: r}) RETURN r, p.g")]
+    [InlineData("UNWIND $rows AS r MATCH (p:$any(['P', 'X'])) WHERE p.g = r RETURN r, count(p) AS c")]
+    [InlineData("UNWIND $rows AS r MATCH (p:$('P') {id: r})-[:$('NEXT')*1..3]->(q) RETURN r, q.id")]
+    [InlineData("UNWIND $rows AS r CREATE (n:$('L' + (r % 3)) {i: r}) RETURN labels(n)")]
     [InlineData("CREATE (b:B) WITH b UNWIND $rows AS r CREATE (b)-[:HAS]->(:X {i: r}) RETURN count(*)")]
     public async Task Same_Result_As_A_List(string query)
     {

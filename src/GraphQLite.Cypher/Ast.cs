@@ -88,7 +88,7 @@ public sealed class LabelCheckExpr(Expr target, List<string> labels, LabelExpres
     public readonly List<string> Labels = labels;
     /// <summary>General label expression (n:A|B, n:!A, n:%, ...).</summary>
     public readonly LabelExpression? Expression = expression;
-    public override IEnumerable<Expr> Children => [Target];
+    public override IEnumerable<Expr> Children => Expression is null ? [Target] : [Target, .. Expression.Exprs];
 }
 
 // ============================================================ label expressions
@@ -99,12 +99,29 @@ public abstract class LabelExpression
 
     /// <summary>Top-level conjuncts (A&amp;B&amp;C → [A, B, C]).</summary>
     public virtual IEnumerable<LabelExpression> Conjuncts => [this];
+
+    /// <summary>The names, wildcards and dynamic labels it is made of.</summary>
+    public virtual IEnumerable<LabelExpression> Leaves => [this];
+
+    /// <summary>The expressions of its dynamic labels.</summary>
+    public IEnumerable<Expr> Exprs => Leaves.OfType<LabelDynamic>().Select(d => d.Names);
 }
 
 public sealed class LabelName(string name) : LabelExpression
 {
     public readonly string Name = name;
     public override string ToString() => Name;
+}
+
+/// <summary>
+/// Labels (or relationship types) known only at execution time: <c>$(expr)</c> and <c>$all(expr)</c> stand for all the
+/// names in the value (a string or a list of strings), <c>$any(expr)</c> for at least one of them.
+/// </summary>
+public sealed class LabelDynamic(Expr names, bool any) : LabelExpression
+{
+    public readonly Expr Names = names;
+    public readonly bool Any = any;
+    public override string ToString() => (Any ? "$any(" : "$(") + Names + ")";
 }
 
 public sealed class LabelWildcard : LabelExpression
@@ -116,6 +133,7 @@ public sealed class LabelNot(LabelExpression inner) : LabelExpression
 {
     public readonly LabelExpression Inner = inner;
     public override string ToString() => "!" + Inner;
+    public override IEnumerable<LabelExpression> Leaves => Inner.Leaves;
 }
 
 public sealed class LabelAnd(LabelExpression left, LabelExpression right) : LabelExpression
@@ -123,12 +141,14 @@ public sealed class LabelAnd(LabelExpression left, LabelExpression right) : Labe
     public readonly LabelExpression Left = left, Right = right;
     public override string ToString() => $"({Left}&{Right})";
     public override IEnumerable<LabelExpression> Conjuncts => Left.Conjuncts.Concat(Right.Conjuncts);
+    public override IEnumerable<LabelExpression> Leaves => Left.Leaves.Concat(Right.Leaves);
 }
 
 public sealed class LabelOr(LabelExpression left, LabelExpression right) : LabelExpression
 {
     public readonly LabelExpression Left = left, Right = right;
     public override string ToString() => $"({Left}|{Right})";
+    public override IEnumerable<LabelExpression> Leaves => Left.Leaves.Concat(Right.Leaves);
 
     /// <summary>When the expression is a disjunction of plain names, returns them.</summary>
     public List<string>? Names()
@@ -257,6 +277,12 @@ public sealed class NodePattern(string? variable, List<string> labels, Expr? pro
     public List<string>? AnyLabels;
     /// <summary>Remaining label expression evaluated as a predicate.</summary>
     public LabelExpression? Residual;
+    /// <summary>Dynamic labels the node must match, each on its own.</summary>
+    public List<LabelDynamic>? Dynamic;
+
+    public bool HasLabels => Labels.Count > 0 || AnyLabels != null || Residual != null || Dynamic != null;
+    /// <summary>The expressions of all the dynamic labels.</summary>
+    public IEnumerable<Expr> LabelExprs => (Dynamic ?? []).Concat<LabelExpression>(Residual is null ? [] : [Residual]).SelectMany(l => l.Exprs);
 }
 
 public sealed class RelPattern(string? variable, List<string> types, Expr? props, Direction dir, bool varLength, int? min, int? max)
@@ -268,6 +294,8 @@ public sealed class RelPattern(string? variable, List<string> types, Expr? props
     public readonly bool VarLength = varLength;
     public readonly int? Min = min;
     public readonly int? Max = max;
+    /// <summary>Dynamic types: alternatives, like <see cref="Types"/>.</summary>
+    public List<LabelDynamic>? DynamicTypes;
 }
 
 public enum ShortestKind { None, Shortest, AllShortest }
@@ -347,6 +375,7 @@ public sealed class SetItem(SetKind kind, Expr target, string? key, Expr? value,
     public readonly string? Key = key;
     public readonly Expr? Value = value;
     public readonly List<string>? Labels = labels;
+    public List<LabelDynamic>? DynamicLabels;
 }
 
 public sealed class MergeClause(PatternPart part, List<SetItem> onCreate, List<SetItem> onMatch) : Clause

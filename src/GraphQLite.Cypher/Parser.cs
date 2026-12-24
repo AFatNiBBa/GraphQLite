@@ -276,8 +276,7 @@ public sealed class Parser
             var target = ParsePostfix();
             if (target is LabelCheckExpr lc)
             {
-                if (lc.Expression != null) throw Error("Only plain labels can be set");
-                items.Add(new SetItem(SetKind.Labels, lc.Target, null, null, lc.Labels));
+                items.Add(LabelItem(lc));
                 continue;
             }
             if (target is PropertyExpr pe)
@@ -294,13 +293,28 @@ public sealed class Parser
         return items;
     }
 
+    /// <summary>The labels of a SET or REMOVE: only a conjunction of names and $(...) tells exactly which ones.</summary>
+    private SetItem LabelItem(LabelCheckExpr lc)
+    {
+        if (lc.Expression is null) return new SetItem(SetKind.Labels, lc.Target, null, null, lc.Labels);
+        var names = new List<string>();
+        var dynamic = new List<LabelDynamic>();
+        foreach (var term in lc.Expression.Conjuncts)
+        {
+            if (term is LabelName n) names.Add(n.Name);
+            else if (term is LabelDynamic { Any: false } d) dynamic.Add(d);
+            else throw Error("Only plain labels and $(...) can be set or removed");
+        }
+        return new SetItem(SetKind.Labels, lc.Target, null, null, names) { DynamicLabels = dynamic };
+    }
+
     private RemoveClause ParseRemove()
     {
         var items = new List<SetItem>();
         do
         {
             var target = ParsePostfix();
-            if (target is LabelCheckExpr { Expression: null } lc) items.Add(new SetItem(SetKind.Labels, lc.Target, null, null, lc.Labels));
+            if (target is LabelCheckExpr lc) items.Add(LabelItem(lc));
             else if (target is PropertyExpr pe) items.Add(new SetItem(SetKind.Property, pe.Target, pe.Key, null, null));
             else throw Error("Invalid REMOVE item");
         } while (Accept(TokKind.Comma));
@@ -484,6 +498,7 @@ public sealed class Parser
         var labels = new List<string>();
         List<string>? any = null;
         LabelExpression? residual = null;
+        List<LabelDynamic>? dynamic = null;
         if (Accept(TokKind.Colon))
         {
             int saved = _noPipe;
@@ -493,6 +508,7 @@ public sealed class Parser
             foreach (var term in le.Conjuncts)
             {
                 if (term is LabelName n) { if (!labels.Contains(n.Name)) labels.Add(n.Name); }
+                else if (term is LabelDynamic d) (dynamic ??= []).Add(d);
                 else if (any is null && term is LabelOr o && o.Names() is { } names) any = names;
                 else residual = residual is null ? term : new LabelAnd(residual, term);
             }
@@ -501,7 +517,7 @@ public sealed class Parser
         if (Is(TokKind.LBrace)) props = ParseMapLiteral();
         else if (Is(TokKind.Param)) { int s = _p; var t = Advance(); props = Mark(s, new ParamExpr(t.Text)); }
         Expect(TokKind.RParen, "')'");
-        return new NodePattern(v, labels, props) { AnyLabels = any, Residual = residual };
+        return new NodePattern(v, labels, props) { AnyLabels = any, Residual = residual, Dynamic = dynamic };
     }
 
     // ------------------------------------------------------------------ label expressions
@@ -509,12 +525,34 @@ public sealed class Parser
     /// <summary>When &gt; 0 a '|' ends a label expression (inside list comprehensions '|' starts the projection).</summary>
     private int _noPipe;
 
-    private bool IsLabelAtomStart(Tok t) => t.Kind is TokKind.Ident or TokKind.LParen or TokKind.Bang or TokKind.Percent;
+    /// <summary>True when a label expression can start at the given offset from the current token.</summary>
+    private bool IsLabelAtomStart(int offset) =>
+        PeekTok(offset).Kind is TokKind.Ident or TokKind.LParen or TokKind.Bang or TokKind.Percent || IsDynamicStart(offset);
+
+    /// <summary>True for <c>$(</c>, <c>$all(</c> and <c>$any(</c> (the last two are read by the lexer as parameters).</summary>
+    private bool IsDynamicStart(int offset) =>
+        PeekTok(offset) is var t
+        && (t.Kind == TokKind.Dollar || t.Kind == TokKind.Param && (IsAny(t) || t.Text.Equals("all", StringComparison.OrdinalIgnoreCase)))
+        && PeekTok(offset + 1).Kind == TokKind.LParen;
+
+    private static bool IsAny(Tok t) => t.Text.Equals("any", StringComparison.OrdinalIgnoreCase);
+
+    private LabelDynamic ParseDynamic()
+    {
+        bool any = IsAny(Advance());
+        Expect(TokKind.LParen, "'('");
+        int saved = _noPipe;
+        _noPipe = 0;
+        var names = ParseExpr();
+        _noPipe = saved;
+        Expect(TokKind.RParen, "')'");
+        return new LabelDynamic(names, any);
+    }
 
     private LabelExpression ParseLabelOr()
     {
         var l = ParseLabelAnd();
-        while (_noPipe == 0 && Is(TokKind.Pipe) && IsLabelAtomStart(PeekTok()) || Is(TokKind.Pipe) && PeekTok().Kind == TokKind.Colon && _noPipe == 0)
+        while (_noPipe == 0 && Is(TokKind.Pipe) && IsLabelAtomStart(1) || Is(TokKind.Pipe) && PeekTok().Kind == TokKind.Colon && _noPipe == 0)
         {
             Advance();
             Accept(TokKind.Colon);
@@ -526,7 +564,7 @@ public sealed class Parser
     private LabelExpression ParseLabelAnd()
     {
         var l = ParseLabelNot();
-        while ((Is(TokKind.Amp) || Is(TokKind.Colon)) && IsLabelAtomStart(PeekTok()))
+        while ((Is(TokKind.Amp) || Is(TokKind.Colon)) && IsLabelAtomStart(1))
         {
             Advance();
             l = new LabelAnd(l, ParseLabelNot());
@@ -538,6 +576,7 @@ public sealed class Parser
     {
         if (Accept(TokKind.Bang)) return new LabelNot(ParseLabelNot());
         if (Accept(TokKind.Percent)) return new LabelWildcard();
+        if (IsDynamicStart(0)) return ParseDynamic();
         if (Accept(TokKind.LParen))
         {
             int saved = _noPipe;
@@ -557,6 +596,7 @@ public sealed class Parser
         Expect(TokKind.Minus, "'-'");
         string? v = null;
         var types = new List<string>();
+        List<LabelDynamic>? dynamic = null;
         Expr? props = null;
         bool varLength = false;
         int? min = null, max = null;
@@ -565,12 +605,12 @@ public sealed class Parser
             if (Is(TokKind.Ident)) v = Advance().Text;
             if (Accept(TokKind.Colon))
             {
-                types.Add(SchemaName());
-                while (Accept(TokKind.Pipe))
+                do
                 {
-                    Accept(TokKind.Colon);
-                    types.Add(SchemaName());
-                }
+                    if (types.Count > 0 || dynamic != null) Accept(TokKind.Colon);
+                    if (IsDynamicStart(0)) (dynamic ??= []).Add(ParseDynamic());
+                    else types.Add(SchemaName());
+                } while (Accept(TokKind.Pipe));
             }
             if (Accept(TokKind.Star))
             {
@@ -589,7 +629,7 @@ public sealed class Parser
         Expect(TokKind.Minus, "'-'");
         if (Accept(TokKind.Gt)) right = true;
         var dir = left == right ? Direction.Both : (right ? Direction.Out : Direction.In);
-        return new RelPattern(v, types, props, dir, varLength, min, max);
+        return new RelPattern(v, types, props, dir, varLength, min, max) { DynamicTypes = dynamic };
     }
 
     // ------------------------------------------------------------------ expressions
@@ -776,7 +816,7 @@ public sealed class Parser
                 Expect(TokKind.RBracket, "']'");
                 e = Mark(s, new IndexExpr(e, idx));
             }
-            else if (Is(TokKind.Colon) && IsLabelAtomStart(PeekTok()))
+            else if (Is(TokKind.Colon) && IsLabelAtomStart(1))
             {
                 Advance();
                 var le = ParseLabelOr();

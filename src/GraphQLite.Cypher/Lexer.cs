@@ -11,6 +11,7 @@ internal enum TokKind : byte
     Integer,
     Float,
     Param,      // $name
+    Dollar,     // the $ of $(expr)
     LParen, RParen, LBracket, RBracket, LBrace, RBrace,
     Comma, Dot, DotDot, Colon, Semicolon, Pipe,
     Plus, Minus, Star, Slash, Percent, Caret,
@@ -127,6 +128,11 @@ internal static class Lexer
                 }
                 int ps = i;
                 while (i < s.Length && (char.IsLetterOrDigit(s[i]) || s[i] == '_')) i++;
+                if (ps == i && i < s.Length && s[i] == '(')
+                {
+                    toks.Add(new Tok(TokKind.Dollar, "$", start, i));
+                    continue;
+                }
                 if (ps == i) throw new CypherSyntaxException("Expected parameter name after '$'", start);
                 toks.Add(new Tok(TokKind.Param, text[ps..i], start, i));
                 continue;

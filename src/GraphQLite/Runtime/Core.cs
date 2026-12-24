@@ -226,7 +226,7 @@ internal abstract class UnaryOperator(Operator input) : Operator
 internal interface IPartitionedScan
 {
     /// <summary>Estimated number of rows produced for one input row.</summary>
-    long EstimateRows(StoreTx tx);
+    long EstimateRows(ExecContext ctx);
 }
 
 /// <summary>Produces exactly one (current) row. Used as the leaf of every pipeline and nested plan.</summary>

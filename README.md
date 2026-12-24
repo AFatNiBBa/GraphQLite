@@ -284,7 +284,13 @@ default, e lo stesso Neo4j embedded in Java), stessi dati e stesse query, tutto 
 - lunghezza variabile `*`, `*n`, `*n..m`;
 - path con nome, `shortestPath`, `allShortestPaths`;
 - unicità delle relazioni all'interno di un `MATCH`;
-- **espressioni sulle label**: `:A|B` (OR), `:A&B` / `:A:B` (AND), `:!A` (NOT), `:%` (qualunque label), parentesi.
+- **espressioni sulle label**: `:A|B` (OR), `:A&B` / `:A:B` (AND), `:!A` (NOT), `:%` (qualunque label), parentesi;
+- **label e tipi dinamici**, calcolati durante l'esecuzione da una stringa o una lista di stringhe:
+  - `(n:$($label))` o `$all(...)` le richiede tutte, `(n:$any($labels))` almeno una; per le relazioni `-[r:$($tipo)]->`;
+  - `$(...)` vale anche in `CREATE`, `MERGE`, `SET n:$(...)` e `REMOVE n:$(...)`. Una relazione da creare deve avere un solo tipo;
+  - dentro le parentesi va qualsiasi espressione. Per i tipi di relazione può usare solo variabili delle clausole precedenti;
+  - una lista vuota in `$(...)` non pone condizioni, in `$any(...)` non trova nulla; null e stringhe vuote danno errore;
+  - usano gli indici: quale, si decide a ogni esecuzione in base alle label ricevute.
 
 **Espressioni**:
 - aritmetica, confronti concatenati, logica a tre valori;

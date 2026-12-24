@@ -54,6 +54,11 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 - Recovery: replay dei frame del WAL validati da CRC32C; il replay è idempotente byte per byte, quindi corretto anche dopo un checkpoint interrotto
 - Indici: B+tree con chiavi `[tag][valore][id nodo 8 byte big-endian]`; il planner tiene **sempre** il predicato originale come filtro sopra al seek (le stringhe nelle chiavi sono troncate a 900 byte)
 - Gli indici unique hanno anche un `HashIndex` (`IndexDef.HashSlot`, flag nel catalogo; i cataloghi senza flag restano validi e usano solo il B+tree). Salva solo (hash a 64 bit, id), non i valori: i risultati sono **candidati** da verificare (filtro del planner, `FindConflict`). `HashIndex.HashOf` è persistito su disco: non va mai cambiato. Usato per `Equal`/`In` nel seek e per i controlli di unicità; range, prefissi e backfill restano sul B+tree
+- Label e tipi dinamici (`$(expr)`, `$any(expr)`; AST `LabelDynamic`, `Runtime/DynamicLabels.cs`): i nomi si risolvono a ogni riga in ingresso, il piano resta uno solo per qualunque label
+  - `DynamicLabelScanOp` riceve dal planner i seek possibili (proprietà indicizzate su **qualche** label) e sceglie l'indice all'esecuzione, altrimenti usa le bitmap. Con `$any` unisce gli indici disponibili e lo scan delle label che non ne hanno. È anche `IPartitionedScan`: con un indice `EstimateRows` dà 0 (niente parallelismo), e un worker non deve mai usare l'indice (uscirebbe dal suo intervallo di id)
+  - il predicato sulla label resta come filtro solo se lo scan non lo copre; quello sulla proprietà resta sempre
+  - `DynamicTokens` tiene in cache gli ultimi nomi confrontando le stringhe per riferimento, non l'array: il chiamante può modificare un `Value[]` tra due esecuzioni
+  - i tipi di relazione possono usare solo variabili delle clausole precedenti: l'ordine di visita del pattern dipende dalle statistiche
 - Il blob del catalogo non viene mai liberato: il suo indirizzo è univoco e fa da chiave per la cache dei piani
 - Esecuzione parallela (`Runtime/Partitioning.cs`: `FindLeaf`, `Workers`, `Ranges`), usata da `AggregateOp`, `SortOp` (ordinamento / top-N per intervallo, poi fusione con spareggio sull'indice dell'intervallo) e `GatherOp` (`Runtime/Gather.cs`):
   - `GatherOp` lo inserisce `Planner.Parallelize` solo nel piano principale delle query di sola lettura, sopra la catena massimale, scendendo attraverso gli operatori con `UnaryOperator.WithInput` (`Skip`, `Distinct`, `Projection`, `Filter`) e i rami di `UnionOp`; mai sotto `LimitOp` (lo scan sequenziale si ferma dopo poche righe)
@@ -82,7 +87,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 
 ## Trappole (invarianti da rispettare)
 - **I cursori tengono indirizzi, non puntatori, tra una `Next()` e l'altra**: con `CALL { } IN TRANSACTIONS` può avvenire un checkpoint a metà query e i puntatori all'overlay diventerebbero invalidi
-- Il planner inserisce barriere `Eager` per: scrittura dopo lettura, `DELETE` dopo letture, espansione a lunghezza variabile prima di `CREATE`/`MERGE`, index scan attivo prima di una scrittura (una `SET` su una proprietà indicizzata durante un seek saltava righe). Non rimuoverle senza un test che lo giustifichi
+- Il planner inserisce barriere `Eager` per: scrittura dopo lettura, `DELETE` dopo letture, espansione a lunghezza variabile prima di `CREATE`/`MERGE`, index scan attivo prima di una scrittura (una `SET` su una proprietà indicizzata durante un seek saltava righe), `SET` / `REMOVE` di una label che la query sta leggendo (`BeforeLabelWrite`: `MATCH (a:A)-->(b) SET b:A` trovava anche i `b` appena etichettati; non serve se il nodo scritto è l'unico letto). Non rimuoverle senza un test che lo giustifichi
 - Le label e i tipi creati prima nella stessa query devono essere visibili alle clausole successive: i token si risolvono per riga finché non sono tutti risolti
 - La cache dei piani non deve mai memorizzare un piano se la transazione ha cambiato lo schema
 - I parametri del costruttore primario non sono accessibili dalle classi annidate: servono campi `private readonly` espliciti

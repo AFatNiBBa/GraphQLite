@@ -35,6 +35,17 @@ internal sealed partial class Planner
     /// <summary>An index range scan is active in the pipeline: writes could move B+tree entries under it.</summary>
     private bool _indexSinceBarrier;
     private bool _isWrite;
+    /// <summary>
+    /// Labels tested so far, and whether some of them are not known (dynamic, negated, ...): writing one of them while
+    /// the nodes are still being read could change which ones are found.
+    /// </summary>
+    private readonly HashSet<string> _labelsRead = new(StringComparer.Ordinal);
+    private bool _anyLabelRead;
+    /// <summary>
+    /// Slot of the only node read since the last barrier, by a scan that runs once, or -1: changing the labels of a
+    /// node already read cannot affect the following ones.
+    /// </summary>
+    private int _onlyNodeRead = -1;
 
     private Planner(StoreTx store) => _store = store;
 
@@ -232,11 +243,11 @@ internal sealed partial class Planner
             case MergeClause mc:
                 return PlanMerge(op, scope, mc);
             case SetClause sc:
-                op = BeforeWrite(op);
+                op = BeforeLabelWrite(BeforeWrite(op), sc.Items, scope);
                 MarkWrite();
                 return new SetOp(op, CompileSetItems(sc.Items, scope), false);
             case RemoveClause rc:
-                op = BeforeWrite(op);
+                op = BeforeLabelWrite(BeforeWrite(op), rc.Items, scope);
                 MarkWrite();
                 return new SetOp(op, CompileSetItems(rc.Items, scope), true);
             case DeleteClause dc:
@@ -312,6 +323,29 @@ internal sealed partial class Planner
 
     /// <summary>Called before planning an updating clause.</summary>
     private Operator BeforeWrite(Operator op) => _indexSinceBarrier ? Barrier(op) : op;
+
+    private void ReadsLabels(LabelExpression e)
+    {
+        foreach (var leaf in e.Leaves)
+        {
+            if (leaf is LabelName n) _labelsRead.Add(n.Name);
+            else _anyLabelRead = true;
+        }
+    }
+
+    /// <summary>Called before planning a SET or REMOVE: a label the query is reading can change only when all the rows have been read.</summary>
+    private Operator BeforeLabelWrite(Operator op, IEnumerable<SetItem> items, Dictionary<string, int> scope)
+    {
+        if (!_readsSinceBarrier) return op;
+        foreach (var it in items)
+        {
+            if (it.Kind != SetKind.Labels) continue;
+            bool conflict = _anyLabelRead || it.Labels!.Any(_labelsRead.Contains) || it.DynamicLabels is { Count: > 0 } && _labelsRead.Count > 0;
+            if (!conflict || it.Target is VarExpr v && scope.TryGetValue(v.Name, out int slot) && slot == _onlyNodeRead) continue;
+            return Barrier(op);
+        }
+        return op;
+    }
 
     private Operator PlanSubquery(Operator op, Dictionary<string, int> scope, SubqueryClause sq)
     {
@@ -579,6 +613,8 @@ internal sealed partial class Planner
         public required Dictionary<string, List<string>> Labels;
         /// <summary>Disjunctions (at least one of) per node variable.</summary>
         public required Dictionary<string, List<string>> AnyLabels;
+        /// <summary>Dynamic labels per node variable, with the predicate that tests them.</summary>
+        public required Dictionary<string, List<(LabelDynamic Label, Pred Pred)>> Dynamic;
         public required List<int> ClauseRels;
     }
 
@@ -587,7 +623,14 @@ internal sealed partial class Planner
         foreach (var part in parts)
         {
             foreach (var n in part.Nodes) n.Variable ??= Anon();
-            foreach (var r in part.Rels) r.Variable ??= Anon();
+            foreach (var r in part.Rels)
+            {
+                r.Variable ??= Anon();
+                // which end of a relationship is read first depends on the statistics: the expression cannot
+                foreach (var d in r.DynamicTypes ?? [])
+                    if (!BoundIn(FreeVars(d.Names), scope))
+                        throw new CypherSemanticException($"The relationship type {d} can only use variables defined by the previous clauses");
+            }
         }
         var preds = new List<Pred>();
         if (where != null)
@@ -595,11 +638,13 @@ internal sealed partial class Planner
 
         var labels = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         var anyLabels = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var dynamic = new Dictionary<string, List<(LabelDynamic, Pred)>>(StringComparer.Ordinal);
         foreach (var part in parts)
         {
             foreach (var n in part.Nodes)
             {
                 var v = n.Variable!;
+                _labelsRead.UnionWith(n.Labels);
                 if (!labels.TryGetValue(v, out var l)) labels[v] = l = new List<string>();
                 foreach (var x in n.Labels) if (!l.Contains(x)) l.Add(x);
                 var target = new VarExpr(v) { Text = v };
@@ -610,8 +655,14 @@ internal sealed partial class Planner
                     for (int i = 1; i < n.AnyLabels.Count; i++) or = new LabelOr(or, new LabelName(n.AnyLabels[i]));
                     preds.Add(new Pred(new LabelCheckExpr(target, [], or) { Text = v + ":" + or }, [v]));
                 }
-                if (n.Residual != null)
-                    preds.Add(new Pred(new LabelCheckExpr(target, [], n.Residual) { Text = v + ":" + n.Residual }, [v]));
+                if (n.Residual != null) preds.Add(LabelPred(target, n.Residual));
+                foreach (var d in n.Dynamic ?? [])
+                {
+                    var pred = LabelPred(target, d);
+                    preds.Add(pred);
+                    if (!dynamic.TryGetValue(v, out var ds)) dynamic[v] = ds = [];
+                    ds.Add((d, pred));
+                }
                 AddInlineProps(preds, v, n.Props);
             }
             foreach (var r in part.Rels)
@@ -627,7 +678,7 @@ internal sealed partial class Planner
         foreach (var v in anyLabels.Keys.ToList())
             if (scope.ContainsKey(v)) anyLabels.Remove(v);
 
-        var st = new MatchState { Scope = scope, Preds = preds, Labels = labels, AnyLabels = anyLabels, ClauseRels = new List<int>() };
+        var st = new MatchState { Scope = scope, Preds = preds, Labels = labels, AnyLabels = anyLabels, Dynamic = dynamic, ClauseRels = new List<int>() };
         var remaining = new List<PatternPart>(parts);
         op = ApplyFilters(op, st);
         while (remaining.Count > 0)
@@ -656,6 +707,12 @@ internal sealed partial class Planner
             op = Filter(op, Compile(p.Expr, scope), p.Expr.Text);
         }
         return op;
+    }
+
+    private static Pred LabelPred(VarExpr target, LabelExpression e)
+    {
+        var check = new LabelCheckExpr(target, [], e) { Text = target.Name + ":" + e };
+        return new Pred(check, FreeVars(check));
     }
 
     private static void AddInlineProps(List<Pred> preds, string variable, Expr? props)
@@ -698,7 +755,7 @@ internal sealed partial class Planner
         }, text);
     }
 
-    private enum LeafKind { AllNodes, Label, LabelAny, Index, Id }
+    private enum LeafKind { AllNodes, Label, LabelAny, Index, Id, Dynamic }
 
     private sealed class Leaf
     {
@@ -711,6 +768,8 @@ internal sealed partial class Planner
         public string? Label;
         public string? Key;
         public string Desc = "";
+        /// <summary>Seeks to try at execution time, when the labels are known, most selective first.</summary>
+        public List<Leaf> Seeks = [];
     }
 
     private static bool BoundIn(HashSet<string> deps, Dictionary<string, int> scope) => deps.All(scope.ContainsKey);
@@ -748,8 +807,10 @@ internal sealed partial class Planner
         var v = node.Variable!;
         var labels = st.Labels.TryGetValue(v, out var l) ? l : [];
         var best = new Leaf { Kind = LeafKind.AllNodes, Cost = _store.NodeCount * 1.2 + 10 };
-        long LabelCount(string name)
+        // for a label not known yet (null) the average
+        double LabelCount(string? name)
         {
+            if (name is null) return (double)_store.NodeCount / Math.Max(1, _store.Labels.Count);
             int id = _store.Labels.Lookup(name);
             return id < 0 ? 0 : _store.LabelCount(id);
         }
@@ -760,9 +821,12 @@ internal sealed partial class Planner
         }
         if (labels.Count == 0 && st.AnyLabels.TryGetValue(v, out var any))
         {
-            double c = any.Sum(a => (double)LabelCount(a)) + 1;
+            double c = any.Sum(LabelCount) + 1;
             if (c < best.Cost) best = new Leaf { Kind = LeafKind.LabelAny, Cost = c };
         }
+        // dynamic labels that can be resolved before reading the node
+        var dynamic = DynamicLabels(v, st);
+        var seeks = new List<Leaf>();
         var catalog = _store.Catalog;
         foreach (var p in st.Preds)
         {
@@ -783,56 +847,80 @@ internal sealed partial class Planner
             if (PropertyPredicate(p.Expr, v, st.Scope) is not { } pp) continue;
             int key = _store.PropKeys.Lookup(pp.Key);
             if (key < 0) continue;
+            if (dynamic.Count > 0 && Array.Exists(catalog.Indexes, ix => ix.Key == key)) seeks.Add(SeekLeaf(p, pp, v, st, LabelCount(null), false));
             foreach (var lbl in labels)
             {
                 int lid = _store.Labels.Lookup(lbl);
                 if (lid < 0 || catalog.Find(lid, key) is not { } ix) continue;
-                double n = LabelCount(lbl);
-                Leaf cand;
-                switch (pp.Op)
-                {
-                    case BinOp.Eq:
-                        cand = new Leaf { Mode = SeekMode.Equal, Cost = ix.Unique ? 0.5 : 1 + n / 1000.0, Value = pp.Other, Desc = "= " + pp.Other.Text };
-                        break;
-                    case BinOp.In:
-                        cand = new Leaf { Mode = SeekMode.In, Cost = (pp.Other is ListExpr le ? le.Items.Count : 10) * (ix.Unique ? 0.5 : 1 + n / 1000.0), Value = pp.Other, Desc = "IN " + pp.Other.Text };
-                        break;
-                    case BinOp.StartsWith:
-                        cand = new Leaf { Mode = SeekMode.Prefix, Cost = 2 + n * 0.05, Value = pp.Other, Desc = "STARTS WITH " + pp.Other.Text };
-                        break;
-                    default:
-                        {
-                            // range: combine with a matching bound on the other side if present
-                            cand = new Leaf { Mode = SeekMode.Range, Cost = 2 + n * 0.3 };
-                            void Bound(BinOp op, Expr other)
-                            {
-                                if (op is BinOp.Gt or BinOp.Ge) { cand.Low ??= other; if (cand.Low == other) cand.LowInclusive = op == BinOp.Ge; }
-                                else { cand.High ??= other; if (cand.High == other) cand.HighInclusive = op == BinOp.Le; }
-                            }
-                            Bound(pp.Op, pp.Other);
-                            foreach (var q in st.Preds)
-                            {
-                                if (q == p || q.Used || PropertyPredicate(q.Expr, v, st.Scope) is not { } qq || qq.Key != pp.Key) continue;
-                                if (qq.Op is BinOp.Lt or BinOp.Le or BinOp.Gt or BinOp.Ge) Bound(qq.Op, qq.Other);
-                            }
-                            if (cand.Low != null && cand.High != null) cand.Cost = 2 + n * 0.1;
-                            cand.Desc = (cand.Low != null ? (cand.LowInclusive ? ">= " : "> ") + cand.Low.Text : "") +
-                                        (cand.Low != null && cand.High != null ? " AND " : "") +
-                                        (cand.High != null ? (cand.HighInclusive ? "<= " : "< ") + cand.High.Text : "");
-                            break;
-                        }
-                }
+                var cand = SeekLeaf(p, pp, v, st, LabelCount(lbl), ix.Unique);
                 if (cand.Cost < best.Cost)
                 {
                     cand.Kind = LeafKind.Index;
                     cand.Label = lbl;
-                    cand.Key = pp.Key;
                     best = cand;
                 }
             }
         }
+        if (dynamic.Count > 0)
+        {
+            seeks.Sort((a, b) => a.Cost.CompareTo(b.Cost));
+            double c = LabelCount(null) + 1;
+            if (best.Kind is LeafKind.Label or LeafKind.LabelAny) c = Math.Min(c, best.Cost); // all the labels are used together
+            if (seeks.Count > 0) c = Math.Min(c, seeks[0].Cost);
+            if (c <= best.Cost) best = new Leaf { Kind = LeafKind.Dynamic, Cost = c, Seeks = seeks };
+        }
         return best;
     }
+
+    /// <summary>The index seek for a predicate on a property, on a label with <paramref name="n"/> nodes.</summary>
+    private static Leaf SeekLeaf(Pred p, (string Key, BinOp Op, Expr Other) pp, string v, MatchState st, double n, bool unique)
+    {
+        Leaf cand;
+        switch (pp.Op)
+        {
+            case BinOp.Eq:
+                cand = new Leaf { Mode = SeekMode.Equal, Cost = unique ? 0.5 : 1 + n / 1000.0, Value = pp.Other, Desc = "= " + pp.Other.Text };
+                break;
+            case BinOp.In:
+                cand = new Leaf { Mode = SeekMode.In, Cost = (pp.Other is ListExpr le ? le.Items.Count : 10) * (unique ? 0.5 : 1 + n / 1000.0), Value = pp.Other, Desc = "IN " + pp.Other.Text };
+                break;
+            case BinOp.StartsWith:
+                cand = new Leaf { Mode = SeekMode.Prefix, Cost = 2 + n * 0.05, Value = pp.Other, Desc = "STARTS WITH " + pp.Other.Text };
+                break;
+            default:
+                {
+                    // range: combine with a matching bound on the other side if present
+                    cand = new Leaf { Mode = SeekMode.Range, Cost = 2 + n * 0.3 };
+                    void Bound(BinOp op, Expr other)
+                    {
+                        if (op is BinOp.Gt or BinOp.Ge) { cand.Low ??= other; if (cand.Low == other) cand.LowInclusive = op == BinOp.Ge; }
+                        else { cand.High ??= other; if (cand.High == other) cand.HighInclusive = op == BinOp.Le; }
+                    }
+                    Bound(pp.Op, pp.Other);
+                    foreach (var q in st.Preds)
+                    {
+                        if (q == p || q.Used || PropertyPredicate(q.Expr, v, st.Scope) is not { } qq || qq.Key != pp.Key) continue;
+                        if (qq.Op is BinOp.Lt or BinOp.Le or BinOp.Gt or BinOp.Ge) Bound(qq.Op, qq.Other);
+                    }
+                    if (cand.Low != null && cand.High != null) cand.Cost = 2 + n * 0.1;
+                    cand.Desc = (cand.Low != null ? (cand.LowInclusive ? ">= " : "> ") + cand.Low.Text : "") +
+                                (cand.Low != null && cand.High != null ? " AND " : "") +
+                                (cand.High != null ? (cand.HighInclusive ? "<= " : "< ") + cand.High.Text : "");
+                    break;
+                }
+        }
+        cand.Key = pp.Key;
+        return cand;
+    }
+
+    /// <summary>The unused predicates on dynamic labels of a node that only need variables already bound.</summary>
+    private static List<(LabelDynamic Label, Pred Pred)> DynamicLabels(string v, MatchState st) =>
+        st.Dynamic.TryGetValue(v, out var all) ? all.FindAll(d => !d.Pred.Used && BoundIn(FreeVars(d.Label.Names), st.Scope)) : [];
+
+    private IndexSeek CompileSeek(Leaf leaf, MatchState st) => new(new TokenRef(leaf.Key!, TokenKind.PropKey), leaf.Mode,
+        leaf.Value is null ? null : Compile(leaf.Value, st.Scope),
+        leaf.Low is null ? null : Compile(leaf.Low, st.Scope), leaf.LowInclusive,
+        leaf.High is null ? null : Compile(leaf.High, st.Scope), leaf.HighInclusive, leaf.Desc);
 
     private Operator BuildLeaf(Operator op, NodePattern node, MatchState st)
     {
@@ -841,6 +929,7 @@ internal sealed partial class Planner
         int slot = NewSlot();
         var labelNames = st.Labels.TryGetValue(v, out var l) ? l : [];
         var labels = labelNames.Select(x => new TokenRef(x, TokenKind.Label)).ToArray();
+        _onlyNodeRead = !_readsSinceBarrier && AtMostOneRow(op) ? slot : -1;
         _readsSinceBarrier = true;
         switch (leaf.Kind)
         {
@@ -855,11 +944,26 @@ internal sealed partial class Planner
                 break;
             case LeafKind.Index:
                 _indexSinceBarrier = true;
-                op = new NodeIndexSeekOp(op, slot, v, labels, new TokenRef(leaf.Label!, TokenKind.Label), new TokenRef(leaf.Key!, TokenKind.PropKey),
-                    leaf.Mode, leaf.Value is null ? null : Compile(leaf.Value, st.Scope),
-                    leaf.Low is null ? null : Compile(leaf.Low, st.Scope), leaf.LowInclusive,
-                    leaf.High is null ? null : Compile(leaf.High, st.Scope), leaf.HighInclusive, leaf.Desc);
+                op = new NodeIndexSeekOp(op, slot, v, labels, new TokenRef(leaf.Label!, TokenKind.Label), CompileSeek(leaf, st));
                 break;
+            case LeafKind.Dynamic:
+                {
+                    var any = (st.AnyLabels.TryGetValue(v, out var a) ? a : []).Select(x => new TokenRef(x, TokenKind.Label)).ToArray();
+                    var dynamic = new List<DynamicTokens>();
+                    bool hasAny = any.Length > 0, deterministic = true;
+                    foreach (var (label, pred) in DynamicLabels(v, st))
+                    {
+                        if (label.Any && hasAny) continue; // stays a filter
+                        hasAny |= label.Any;
+                        pred.Used = true;
+                        deterministic &= !IsRandom(label.Names);
+                        dynamic.Add(Dynamic(label, TokenKind.Label, new CompileScope(st.Scope)));
+                    }
+                    _anyLabelRead = true;
+                    if (leaf.Seeks.Count > 0) _indexSinceBarrier = true;
+                    op = new DynamicLabelScanOp(op, slot, v, labels, any, dynamic.ToArray(), leaf.Seeks.Select(s => CompileSeek(s, st)).ToArray(), deterministic);
+                    break;
+                }
             case LeafKind.Id:
                 op = new NodeByIdSeekOp(op, slot, v, Compile(leaf.Value!, st.Scope));
                 if (labels.Length > 0)
@@ -915,14 +1019,13 @@ internal sealed partial class Planner
         int fromSlot = scope[from.Variable!];
         bool toBound = scope.TryGetValue(to.Variable!, out int toSlot);
         if (!toBound) toSlot = NewSlot();
-        var types = rel.Types.Select(t => new TokenRef(t, TokenKind.RelType)).ToArray();
+        var types = CompileTypes(rel, scope);
         var toLabels = toBound ? [] : (st.Labels.TryGetValue(to.Variable!, out var l) ? l : []).Select(x => new TokenRef(x, TokenKind.Label)).ToArray();
         bool relBound = scope.TryGetValue(rel.Variable!, out int boundRel);
         int relSlot = NewSlot();
         var uniq = st.ClauseRels.ToArray();
         string arrowL = dir == Direction.In ? "<-" : "-", arrowR = dir == Direction.Out ? "->" : "-";
-        string typeText = types.Length == 0 ? "" : ":" + string.Join("|", types.Select(t => t.Name));
-        string desc = $"({from.Variable}){arrowL}[{(IsAnon(rel.Variable!) ? "" : rel.Variable)}{typeText}{(rel.VarLength ? $"*{rel.Min}..{rel.Max}" : "")}]{arrowR}({to.Variable}{LabelUtil.Format(toLabels)})";
+        string desc = $"({from.Variable}){arrowL}[{(IsAnon(rel.Variable!) ? "" : rel.Variable)}{types}{(rel.VarLength ? $"*{rel.Min}..{rel.Max}" : "")}]{arrowR}({to.Variable}{LabelUtil.Format(toLabels)})";
         if (rel.VarLength)
         {
             (TokenRef, Eval)[] filter = [];
@@ -939,6 +1042,7 @@ internal sealed partial class Planner
             op = new ExpandOp(op, fromSlot, relSlot, toSlot, dir, types, toLabels, toBound, uniq, desc);
         }
         _readsSinceBarrier = true;
+        _onlyNodeRead = -1;
         if (!relBound) st.ClauseRels.Add(relSlot);
         if (!toBound) scope[to.Variable!] = toSlot;
         if (relBound)
@@ -950,6 +1054,10 @@ internal sealed partial class Planner
         return ApplyFilters(op, st);
     }
 
+    private RelTypes CompileTypes(RelPattern rel, Dictionary<string, int> scope) => new(
+        rel.Types.Select(t => new TokenRef(t, TokenKind.RelType)).ToArray(),
+        (rel.DynamicTypes ?? []).Select(d => Dynamic(d, TokenKind.RelType, new CompileScope(scope))).ToArray());
+
     private Operator PlanShortest(Operator op, PatternPart part, MatchState st)
     {
         var scope = st.Scope;
@@ -960,13 +1068,14 @@ internal sealed partial class Planner
         if (!scope.ContainsKey(b.Variable!)) op = BuildLeaf(op, b, st);
         int relSlot = NewSlot();
         int pathSlot = part.PathVariable != null ? NewSlot() : -1;
-        var types = rel.Types.Select(t => new TokenRef(t, TokenKind.RelType)).ToArray();
+        var types = CompileTypes(rel, scope);
         int min = rel.VarLength ? rel.Min ?? 1 : 1;
         int max = rel.VarLength ? rel.Max ?? -1 : 1;
         if (min > 1) throw new CypherSemanticException("shortestPath only supports a minimal length of 0 or 1");
         op = new ShortestPathOp(op, scope[a.Variable!], scope[b.Variable!], relSlot, pathSlot, rel.Dir, types, min, max,
             part.Shortest == ShortestKind.AllShortest);
         _readsSinceBarrier = true;
+        _onlyNodeRead = -1;
         _varExpandSinceBarrier = true;
         scope[rel.Variable!] = relSlot;
         if (part.PathVariable != null) scope[part.PathVariable] = pathSlot;
@@ -989,20 +1098,24 @@ internal sealed partial class Planner
                 var name = n.Variable ??= Anon();
                 if (boundBefore.Contains(name))
                 {
-                    if (!merge && (n.Labels.Count > 0 || n.Props != null))
+                    if (!merge && (n.HasLabels || n.Props != null))
                         throw new CypherSemanticException($"Can't create node `{name}` with labels or properties here. The variable is already declared in this context");
                     continue;
                 }
                 if (created.Contains(name))
                 {
-                    if (n.Labels.Count > 0 || n.Props != null)
+                    if (n.HasLabels || n.Props != null)
                         throw new CypherSemanticException($"Can't create node `{name}` twice with labels or properties");
                     continue;
                 }
                 created.Add(name);
+                if (n.AnyLabels != null || n.Residual != null || n.Dynamic is { } ds && ds.Exists(d => d.Any))
+                    throw new CypherSemanticException("Only plain labels and $(...) can be used in CREATE/MERGE");
+                // compiled before the variable exists: the node cannot depend on itself
+                var dynamic = (n.Dynamic ?? []).Select(d => Dynamic(d, TokenKind.Label, new CompileScope(scope))).ToArray();
                 if (!scope.TryGetValue(name, out var slot)) scope[name] = slot = NewSlot();
                 var props = n.Props is null ? null : CompileProps(n.Props, scope);
-                nodes.Add(new CreateNodeSpec(slot, n.Labels.Distinct().Select(x => new TokenRef(x, TokenKind.Label)).ToArray(), props));
+                nodes.Add(new CreateNodeSpec(slot, n.Labels.Distinct().Select(x => new TokenRef(x, TokenKind.Label)).ToArray(), dynamic, props));
             }
             for (int i = 0; i < part.Rels.Count; i++)
             {
@@ -1014,7 +1127,7 @@ internal sealed partial class Planner
                     throw new CypherSemanticException($"Can't create relationship `{name}`: the variable is already declared in this context");
                 }
                 if (r.VarLength) throw new CypherSemanticException("Variable length relationships cannot be used in CREATE/MERGE");
-                if (r.Types.Count != 1)
+                if (r.Types.Count + (r.DynamicTypes?.Count ?? 0) != 1 || r.DynamicTypes is [{ Any: true }])
                     throw new CypherSemanticException("A single relationship type must be specified for CREATE/MERGE");
                 if (r.Dir == Direction.Both && !merge)
                     throw new CypherSemanticException("Only directed relationships are supported in CREATE");
@@ -1023,7 +1136,8 @@ internal sealed partial class Planner
                 if (r.Dir == Direction.In) (fromSlot, toSlot) = (toSlot, fromSlot);
                 if (!scope.TryGetValue(name, out var slot)) scope[name] = slot = NewSlot();
                 var props = r.Props is null ? null : CompileProps(r.Props, scope);
-                rels.Add(new CreateRelSpec(slot, fromSlot, toSlot, new TokenRef(r.Types[0], TokenKind.RelType), props));
+                rels.Add(new CreateRelSpec(slot, fromSlot, toSlot, r.Types.Count > 0 ? new TokenRef(r.Types[0], TokenKind.RelType) : null,
+                    r.DynamicTypes is [var type] ? Dynamic(type, TokenKind.RelType, new CompileScope(scope)) : null, props));
             }
             if (part.PathVariable != null)
             {
@@ -1060,7 +1174,7 @@ internal sealed partial class Planner
 
     private Operator PlanMerge(Operator op, Dictionary<string, int> scope, MergeClause mc)
     {
-        op = BeforeWrite(op);
+        op = BeforeLabelWrite(BeforeWrite(op), mc.OnCreate.Concat(mc.OnMatch), scope);
         MarkWrite();
         if (_varExpandSinceBarrier) op = Barrier(op);
         var part = mc.Part;
@@ -1148,7 +1262,10 @@ internal sealed partial class Planner
         {
             SetKind.Property => new CompiledSetItem(it.Kind, target, new TokenRef(it.Key!, TokenKind.PropKey),
                 it.Value is null ? null : Compile(it.Value, scope), null),
-            SetKind.Labels => new CompiledSetItem(it.Kind, target, null, null, it.Labels!.Select(l => new TokenRef(l, TokenKind.Label)).ToArray()),
+            SetKind.Labels => new CompiledSetItem(it.Kind, target, null, null, it.Labels!.Select(l => new TokenRef(l, TokenKind.Label)).ToArray())
+            {
+                DynamicLabels = (it.DynamicLabels ?? []).Select(d => Dynamic(d, TokenKind.Label, new CompileScope(scope))).ToArray(),
+            },
             _ => new CompiledSetItem(it.Kind, target, null, Compile(it.Value!, scope), null),
         };
     }

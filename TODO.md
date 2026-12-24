@@ -24,12 +24,12 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - prima di iniziare servono test che simulino il blackout in ogni punto della sequenza.
 - **Scritture.** Restano su un solo thread (scrittore esclusivo). Un'eventuale parallelizzazione riguarderebbe solo la parte di lettura che precede una barriera `Eager`, calcolata in parallelo e poi applicata in sequenza.
 
-## Funzionalità
+## Correttezza
 
-- **Label e tipi di relazione dinamici**, come in Neo4j 5.26: `CREATE (n:$($label))`, `MATCH (n:$any($labels))` / `$all(...)`, `-[r:$($tipo)]->`, `SET n:$($label)`, `REMOVE n:$($label)`. Dentro le parentesi va qualsiasi espressione (stringa o lista di stringhe). Oggi bisogna comporre il testo della query: rischio di injection, e un piano da compilare e tenere in cache per ogni label.
-  - Scritture (`CREATE`, `MERGE`, `SET`, `REMOVE`) abbastanza dirette: il token si risolve per riga.
-  - `MATCH` è più delicato: il planner sceglie scan e indici dalla label, qui nota solo all'esecuzione. Partire da uno scan sulla label risolta all'esecuzione, gli indici dopo.
-  - Prima di iniziare verificare sintassi e semantica (null, lista vuota) sulla documentazione di Neo4j.
+- **Scritture che cambiano le righe ancora da leggere.** Per le label è risolto (`Planner.BeforeLabelWrite`); restano due casi senza barriera `Eager`:
+  - proprietà senza indice: `MATCH (a:X {p: 1})-[:R]->(b) SET b.p = 1` può trovare anche i `b` appena modificati, se vengono letti dopo;
+  - `CREATE` sotto più scan: con due nodi `:A`, `MATCH (a:A), (b:A) CREATE (:A)` crea 6 nodi invece di 4, perché lo scan interno riparte e vede quelli nuovi.
+  - Una barriera sempre presente tiene in memoria tutte le righe: metterla solo quando serve, come per le label (l'unico nodo letto da uno scan che gira una volta sola è sicuro).
 
 ## Non da fare (già valutate)
 

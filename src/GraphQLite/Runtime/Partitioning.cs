@@ -30,7 +30,7 @@ internal static class Partitioning
         if (leaf is null || ctx.Store.IsWriter) return 1;
         int max = ctx.Options.MaxDegreeOfParallelism;
         if (max <= 1) return 1;
-        long rows = ((IPartitionedScan)leaf).EstimateRows(ctx.Store);
+        long rows = ((IPartitionedScan)leaf).EstimateRows(ctx);
         return (int)Math.Min(max, rows / RowsPerWorker);
     }
 

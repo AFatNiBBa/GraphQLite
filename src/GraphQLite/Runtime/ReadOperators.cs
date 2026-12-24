@@ -41,7 +41,7 @@ internal sealed unsafe class AllNodesScanOp(Operator input, int slot, string var
     public override string Details => variable;
     public override Cursor Open(ExecContext ctx) => new C(this, Input.Open(ctx), ctx, slot);
 
-    public long EstimateRows(StoreTx tx) => tx.NodeCount;
+    public long EstimateRows(ExecContext ctx) => ctx.Store.NodeCount;
 
     private sealed class C(AllNodesScanOp op, Cursor input, ExecContext ctx, int slot) : Cursor
     {
@@ -180,8 +180,9 @@ internal sealed class LabelScanOp(Operator input, int slot, string variable, Tok
     public override string Details => variable + LabelUtil.Format(all) + (any.Length > 0 ? ":(" + string.Join("|", any.Select(a => a.Name)) + ")" : "");
     public override Cursor Open(ExecContext ctx) => new C(this, Input.Open(ctx), ctx);
 
-    public long EstimateRows(StoreTx tx)
+    public long EstimateRows(ExecContext ctx)
     {
+        var tx = ctx.Store;
         long n = all.Length == 0 ? 0 : long.MaxValue;
         foreach (var t in all) n = Math.Min(n, t.Resolve(tx) is var id and >= 0 ? tx.LabelCount(id) : 0);
         foreach (var t in any) n += t.Resolve(tx) is var id and >= 0 ? tx.LabelCount(id) : 0;
@@ -221,26 +222,155 @@ internal sealed class LabelScanOp(Operator input, int slot, string variable, Tok
 
 internal enum SeekMode { Equal, In, Range, Prefix }
 
+/// <summary>How to seek a property in an index on it, whatever its label.</summary>
+internal sealed class IndexSeek(TokenRef key, SeekMode mode, Eval? value, Eval? low, bool lowInclusive, Eval? high, bool highInclusive, string desc)
+{
+    public readonly TokenRef Key = key;
+    public readonly SeekMode Mode = mode;
+    public readonly Eval? Value = value;
+    public readonly Eval? Low = low;
+    public readonly bool LowInclusive = lowInclusive;
+    public readonly Eval? High = high;
+    public readonly bool HighInclusive = highInclusive;
+    public readonly string Desc = desc;
+
+    public override string ToString() => Key.Name + " " + Desc;
+}
+
+/// <summary>
+/// Runs an <see cref="IndexSeek"/> on an index. The ids are candidates: they may belong to nodes deleted or changed,
+/// and with <see cref="SeekMode.In"/> they may be repeated.
+/// </summary>
+internal sealed class IndexSeekCursor(IndexSeek seek, ExecContext ctx)
+{
+    private readonly Queue<(byte[] Low, byte[]? High)> _ranges = new();
+    private readonly List<long> _ids = new();
+    private int _idPos;
+    private IndexDef? _ix;
+    private IndexRangeCursor? _cur;
+    private readonly BinWriter _w = new(64);
+
+    private byte[]? Encode(in Value v)
+    {
+        _w.Reset();
+        return IndexKeys.EncodeValue(v, _w) ? _w.Written.ToArray() : null;
+    }
+
+    /// <summary>Evaluates the values to seek on the current row.</summary>
+    public void Start(IndexDef ix)
+    {
+        _ix = ix;
+        _cur = null;
+        _ranges.Clear();
+        _ids.Clear();
+        _idPos = 0;
+        var tx = ctx.Store;
+        switch (seek.Mode)
+        {
+            case SeekMode.Equal when tx.IndexLookup(ix, seek.Value!(ctx), _w, _ids):
+                break;
+            case SeekMode.In when tx.HasHashIndex(ix):
+                {
+                    var v = seek.Value!(ctx);
+                    if (v.Kind != ValueKind.List) break;
+                    foreach (var x in v.ListItems) tx.IndexLookup(ix, x, _w, _ids);
+                    break;
+                }
+            case SeekMode.Equal:
+                {
+                    var k = Encode(seek.Value!(ctx));
+                    if (k != null) _ranges.Enqueue((k, IndexKeys.Successor(k)));
+                    break;
+                }
+            case SeekMode.In:
+                {
+                    var v = seek.Value!(ctx);
+                    if (v.Kind != ValueKind.List) break;
+                    var keys = new HashSet<string>();
+                    foreach (var x in v.ListItems)
+                    {
+                        var k = Encode(x);
+                        if (k != null && keys.Add(Convert.ToBase64String(k))) _ranges.Enqueue((k, IndexKeys.Successor(k)));
+                    }
+                    break;
+                }
+            case SeekMode.Prefix:
+                {
+                    var v = seek.Value!(ctx);
+                    if (v.Kind != ValueKind.String) break;
+                    _w.Reset();
+                    _w.WriteByte(IndexKeys.TString);
+                    IndexKeys.WriteEscaped(_w, v.Str, terminate: false);
+                    var k = _w.Written.ToArray();
+                    _ranges.Enqueue((k, IndexKeys.Successor(k)));
+                    break;
+                }
+            case SeekMode.Range:
+                {
+                    Value lo = seek.Low?.Invoke(ctx) ?? Value.Null, hi = seek.High?.Invoke(ctx) ?? Value.Null;
+                    if (seek.Low != null && lo.IsNull || seek.High != null && hi.IsNull) break;
+                    var any = seek.Low != null ? lo : hi;
+                    byte tag = IndexKeys.TagOf(any.Kind);
+                    if (tag == 0) break;
+                    if (seek.Low != null && seek.High != null && IndexKeys.TagOf(hi.Kind) != tag) break;
+                    byte[] lowKey;
+                    if (seek.Low is null) lowKey = [tag];
+                    else
+                    {
+                        var k = Encode(lo);
+                        if (k is null) break;
+                        lowKey = seek.LowInclusive ? k : IndexKeys.Successor(k) ?? k;
+                    }
+                    byte[]? highKey;
+                    if (seek.High is null) highKey = [(byte)(tag + 1)];
+                    else
+                    {
+                        var k = Encode(hi);
+                        if (k is null) break;
+                        highKey = seek.HighInclusive ? IndexKeys.Successor(k) : k;
+                    }
+                    _ranges.Enqueue((lowKey, highKey));
+                    break;
+                }
+        }
+    }
+
+    public bool Next(out long id)
+    {
+        if (_idPos < _ids.Count)
+        {
+            id = _ids[_idPos++];
+            return true;
+        }
+        while (_cur != null || _ranges.Count > 0)
+        {
+            if (_cur is null)
+            {
+                var (lo, hi) = _ranges.Dequeue();
+                _cur = ctx.Store.IndexScan(_ix!, lo, hi);
+                if (_cur is null) continue;
+            }
+            if (_cur.Next(out id)) return true;
+            _cur = null;
+        }
+        id = -1;
+        return false;
+    }
+}
+
 /// <summary>
 /// Seeks nodes through a (label, property) B+tree index. Falls back to a label scan if the index does not
 /// exist at execution time. Candidates are re-checked by the predicate the planner keeps above this operator.
 /// </summary>
-internal sealed class NodeIndexSeekOp(Operator input, int slot, string variable, TokenRef[] labels, TokenRef label, TokenRef key, SeekMode mode,
-    Eval? value, Eval? low, bool lowInclusive, Eval? high, bool highInclusive, string desc) : UnaryOperator(input)
+internal sealed class NodeIndexSeekOp(Operator input, int slot, string variable, TokenRef[] labels, TokenRef label, IndexSeek seek) : UnaryOperator(input)
 {
     private readonly int slot = slot;
     private readonly TokenRef[] labels = labels;
     private readonly TokenRef label = label;
-    private readonly TokenRef key = key;
-    private readonly SeekMode mode = mode;
-    private readonly Eval? value = value;
-    private readonly Eval? low = low;
-    private readonly bool lowInclusive = lowInclusive;
-    private readonly Eval? high = high;
-    private readonly bool highInclusive = highInclusive;
+    private readonly IndexSeek seek = seek;
 
     public override bool RowLocal => true;
-    public override string Name => mode switch
+    public override string Name => seek.Mode switch
     {
         SeekMode.In => "NodeIndexSeek(IN)",
         SeekMode.Range => "NodeIndexSeekByRange",
@@ -248,106 +378,16 @@ internal sealed class NodeIndexSeekOp(Operator input, int slot, string variable,
         _ => "NodeIndexSeek",
     };
 
-    public override string Details => $"{variable}{LabelUtil.Format(labels)}({key.Name}) {desc}";
+    public override string Details => $"{variable}{LabelUtil.Format(labels)}({seek.Key.Name}) {seek.Desc}";
     public override Cursor Open(ExecContext ctx) => new C(this, Input.Open(ctx), ctx);
 
     private sealed class C(NodeIndexSeekOp op, Cursor input, ExecContext ctx) : Cursor
     {
-        private readonly Queue<(byte[] Low, byte[]? High)> _ranges = new();
-        private readonly List<long> _ids = new();
-        private int _idPos;
-        private IndexDef? _ix;
-        private IndexRangeCursor? _cur;
+        private readonly IndexSeekCursor _seek = new(op.seek, ctx);
+        private bool _active;
         private LabelBitmapIterator? _fallback;
         private HashSet<long>? _seen;
         private int[]? _labels;
-        private readonly BinWriter _w = new(64);
-
-        private byte[]? Encode(in Value v)
-        {
-            _w.Reset();
-            return IndexKeys.EncodeValue(v, _w) ? _w.Written.ToArray() : null;
-        }
-
-        private void Plan()
-        {
-            _ranges.Clear();
-            _ids.Clear();
-            _idPos = 0;
-            _seen = null;
-            var tx = ctx.Store;
-            switch (op.mode)
-            {
-                case SeekMode.Equal when tx.IndexLookup(_ix!, op.value!(ctx), _w, _ids):
-                    break;
-                case SeekMode.In when tx.HasHashIndex(_ix!):
-                    {
-                        var v = op.value!(ctx);
-                        if (v.Kind != ValueKind.List) break;
-                        int n = 0;
-                        foreach (var x in v.ListItems) { tx.IndexLookup(_ix!, x, _w, _ids); n++; }
-                        if (n > 1) _seen = new HashSet<long>();
-                        break;
-                    }
-                case SeekMode.Equal:
-                    {
-                        var k = Encode(op.value!(ctx));
-                        if (k != null) _ranges.Enqueue((k, IndexKeys.Successor(k)));
-                        break;
-                    }
-                case SeekMode.In:
-                    {
-                        var v = op.value!(ctx);
-                        if (v.Kind != ValueKind.List) break;
-                        var keys = new HashSet<string>();
-                        foreach (var x in v.ListItems)
-                        {
-                            var k = Encode(x);
-                            if (k != null && keys.Add(Convert.ToBase64String(k))) _ranges.Enqueue((k, IndexKeys.Successor(k)));
-                        }
-                        if (_ranges.Count > 1) _seen = new HashSet<long>();
-                        break;
-                    }
-                case SeekMode.Prefix:
-                    {
-                        var v = op.value!(ctx);
-                        if (v.Kind != ValueKind.String) break;
-                        _w.Reset();
-                        _w.WriteByte(IndexKeys.TString);
-                        IndexKeys.WriteEscaped(_w, v.Str, terminate: false);
-                        var k = _w.Written.ToArray();
-                        _ranges.Enqueue((k, IndexKeys.Successor(k)));
-                        break;
-                    }
-                case SeekMode.Range:
-                    {
-                        Value lo = op.low?.Invoke(ctx) ?? Value.Null, hi = op.high?.Invoke(ctx) ?? Value.Null;
-                        if (op.low != null && lo.IsNull || op.high != null && hi.IsNull) break;
-                        var any = op.low != null ? lo : hi;
-                        byte tag = IndexKeys.TagOf(any.Kind);
-                        if (tag == 0) break;
-                        if (op.low != null && op.high != null && IndexKeys.TagOf(hi.Kind) != tag) break;
-                        byte[] lowKey;
-                        if (op.low is null) lowKey = [tag];
-                        else
-                        {
-                            var k = Encode(lo);
-                            if (k is null) break;
-                            lowKey = op.lowInclusive ? k : IndexKeys.Successor(k) ?? k;
-                        }
-                        byte[]? highKey;
-                        if (op.high is null) highKey = [(byte)(tag + 1)];
-                        else
-                        {
-                            var k = Encode(hi);
-                            if (k is null) break;
-                            highKey = op.highInclusive ? IndexKeys.Successor(k) : k;
-                        }
-                        _ranges.Enqueue((lowKey, highKey));
-                        break;
-                    }
-            }
-        }
 
         private bool Accept(long id)
         {
@@ -371,43 +411,32 @@ internal sealed class NodeIndexSeekOp(Operator input, int slot, string variable,
                     }
                     _fallback = null;
                 }
-                while (_idPos < _ids.Count)
+                if (_active)
                 {
-                    long id = _ids[_idPos++];
-                    if (!Accept(id)) continue;
-                    ctx.Row[op.slot] = Value.FromNodeId(id);
-                    return true;
-                }
-                while (_cur != null || _ranges.Count > 0)
-                {
-                    if (_cur is null)
-                    {
-                        var (lo, hi) = _ranges.Dequeue();
-                        _cur = tx.IndexScan(_ix!, lo, hi);
-                        if (_cur is null) continue;
-                    }
-                    while (_cur.Next(out long id))
+                    while (_seek.Next(out long id))
                     {
                         if (!Accept(id)) continue;
                         ctx.CheckCancel();
                         ctx.Row[op.slot] = Value.FromNodeId(id);
                         return true;
                     }
-                    _cur = null;
+                    _active = false;
                 }
                 if (!input.Next()) return false;
                 _labels = LabelUtil.Resolve(op.labels, tx, out bool impossible);
                 if (impossible) continue;
-                int lid = op.label.Resolve(tx), kid = op.key.Resolve(tx);
+                int lid = op.label.Resolve(tx), kid = op.seek.Key.Resolve(tx);
                 if (lid < 0 || kid < 0) continue;
-                _ix = tx.Catalog.Find(lid, kid);
-                if (_ix is null)
+                _seen = null;
+                if (tx.Catalog.Find(lid, kid) is not { } ix)
                 {
                     // index dropped after planning: label scan, the predicate above re-checks values
                     _fallback = new LabelBitmapIterator(tx, [lid], []);
                     continue;
                 }
-                Plan();
+                if (op.seek.Mode == SeekMode.In) _seen = [];
+                _seek.Start(ix);
+                _active = true;
             }
         }
     }
@@ -478,26 +507,6 @@ internal static class RelCheck
         foreach (var t in types) if (t == type) return true;
         return false;
     }
-
-    public static bool AllResolved(TokenRef[] tokens, StoreTx store)
-    {
-        foreach (var t in tokens) if (t.Resolve(store) < 0) return false;
-        return true;
-    }
-
-    public static int[]? ResolveTypes(TokenRef[] types, StoreTx store, out bool impossible)
-    {
-        impossible = false;
-        if (types.Length == 0) return null;
-        var list = new List<int>(types.Length);
-        foreach (var t in types)
-        {
-            int id = t.Resolve(store);
-            if (id >= 0) list.Add(id);
-        }
-        if (list.Count == 0) impossible = true;
-        return list.ToArray();
-    }
 }
 
 /// <summary>Iterates adjacency entries of one node block by block, re-fetching page memory on every call.</summary>
@@ -533,14 +542,14 @@ internal unsafe struct AdjWalker
 }
 
 /// <summary>Single-hop expansion. With <c>into</c> the target node is already bound and only checked.</summary>
-internal sealed class ExpandOp(Operator input, int fromSlot, int relSlot, int toSlot, Direction dir, TokenRef[] types,
+internal sealed class ExpandOp(Operator input, int fromSlot, int relSlot, int toSlot, Direction dir, RelTypes types,
     TokenRef[] toLabels, bool into, int[] uniqueSlots, string desc) : UnaryOperator(input)
 {
     private readonly int fromSlot = fromSlot;
     private readonly int relSlot = relSlot;
     private readonly int toSlot = toSlot;
     private readonly Direction dir = dir;
-    private readonly TokenRef[] types = types;
+    private readonly RelTypes types = types;
     private readonly TokenRef[] toLabels = toLabels;
     private readonly bool into = into;
     private readonly int[] uniqueSlots = uniqueSlots;
@@ -562,10 +571,10 @@ internal sealed class ExpandOp(Operator input, int fromSlot, int relSlot, int to
 
         private void Resolve()
         {
-            _types = RelCheck.ResolveTypes(op.types, ctx.Store, out bool i1);
+            _types = op.types.Resolve(ctx, out bool i1, out bool complete);
             _labels = LabelUtil.Resolve(op.toLabels, ctx.Store, out bool i2);
             _impossible = i1 || i2;
-            _complete = RelCheck.AllResolved(op.types, ctx.Store) && !i2;
+            _complete = complete && !i2;
         }
 
         public override bool Next()
@@ -623,7 +632,7 @@ internal sealed class ExpandOp(Operator input, int fromSlot, int relSlot, int to
 }
 
 /// <summary>Variable-length expansion (DFS, relationship-unique trails).</summary>
-internal sealed class VarExpandOp(Operator input, int fromSlot, int relSlot, int toSlot, Direction dir, TokenRef[] types,
+internal sealed class VarExpandOp(Operator input, int fromSlot, int relSlot, int toSlot, Direction dir, RelTypes types,
     TokenRef[] toLabels, bool into, int[] uniqueSlots, int min, int max, (TokenRef Key, Eval Value)[] relFilter, bool reverse, string desc)
     : UnaryOperator(input)
 {
@@ -631,7 +640,7 @@ internal sealed class VarExpandOp(Operator input, int fromSlot, int relSlot, int
     private readonly int relSlot = relSlot;
     private readonly int toSlot = toSlot;
     private readonly Direction dir = dir;
-    private readonly TokenRef[] types = types;
+    private readonly RelTypes types = types;
     private readonly TokenRef[] toLabels = toLabels;
     private readonly bool into = into;
     private readonly int[] uniqueSlots = uniqueSlots;
@@ -665,10 +674,10 @@ internal sealed class VarExpandOp(Operator input, int fromSlot, int relSlot, int
 
         private void Resolve()
         {
-            _types = RelCheck.ResolveTypes(op.types, ctx.Store, out bool i1);
+            _types = op.types.Resolve(ctx, out bool i1, out bool complete);
             _labels = LabelUtil.Resolve(op.toLabels, ctx.Store, out bool i2);
             _impossible = (i1 && op.min > 0) || i2;
-            _complete = RelCheck.AllResolved(op.types, ctx.Store) && !i2;
+            _complete = complete && !i2;
         }
 
         private Frame MakeFrame(long node)
@@ -787,7 +796,7 @@ internal sealed class VarExpandOp(Operator input, int fromSlot, int relSlot, int
 }
 
 /// <summary>shortestPath / allShortestPaths between two bound nodes (BFS; bidirectional for a single path).</summary>
-internal sealed class ShortestPathOp(Operator input, int fromSlot, int toSlot, int relSlot, int pathSlot, Direction dir, TokenRef[] types,
+internal sealed class ShortestPathOp(Operator input, int fromSlot, int toSlot, int relSlot, int pathSlot, Direction dir, RelTypes types,
     int min, int max, bool all) : UnaryOperator(input)
 {
     private readonly int fromSlot = fromSlot;
@@ -795,7 +804,7 @@ internal sealed class ShortestPathOp(Operator input, int fromSlot, int toSlot, i
     private readonly int relSlot = relSlot;
     private readonly int pathSlot = pathSlot;
     private readonly Direction dir = dir;
-    private readonly TokenRef[] types = types;
+    private readonly RelTypes types = types;
     private readonly int min = min;
     private readonly int max = max;
     private readonly bool all = all;
@@ -831,11 +840,7 @@ internal sealed class ShortestPathOp(Operator input, int fromSlot, int toSlot, i
                 var a = ctx.Row[op.fromSlot];
                 var b = ctx.Row[op.toSlot];
                 if (a.Kind != ValueKind.Node || b.Kind != ValueKind.Node) continue;
-                if (!_resolved)
-                {
-                    _types = RelCheck.ResolveTypes(op.types, ctx.Store, out _impossible);
-                    _resolved = RelCheck.AllResolved(op.types, ctx.Store);
-                }
+                if (!_resolved) _types = op.types.Resolve(ctx, out _impossible, out _resolved);
                 if (_impossible) continue;
                 if (op.all || a.EntityId == b.EntityId) Search(a.EntityId, b.EntityId);
                 else SearchBidirectional(a.EntityId, b.EntityId);

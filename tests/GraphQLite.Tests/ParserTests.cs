@@ -28,6 +28,13 @@ public class ParserTests
         Assert.Equal([Value.FromFloat(-2.5), Value.Null, Value.FromString("x")], ret.Projection.Items.Skip(1).Select(i => ((LiteralExpr)i.Expr).Value));
         Assert.Equal(Value.FromInt(10), Assert.IsType<LiteralExpr>(ret.Projection.Limit).Value);
 
+        var dynamic = Assert.IsType<MatchClause>(Assert.IsType<QueryStatement>(Parser.Parse("MATCH (a:P:$($l)&$any(['x', $y]))-[:T|$ALL(a.t)]->(b:!$(c)) RETURN 1")).Parts[0][0]).Pattern[0];
+        Assert.Equal(["P"], dynamic.Nodes[0].Labels);
+        Assert.Equal(["$($l)", "$any(['x', $y])"], dynamic.Nodes[0].Dynamic!.Select(d => d.ToString()));
+        Assert.Equal("!$(c)", dynamic.Nodes[1].Residual?.ToString());
+        Assert.Equal(["T"], dynamic.Rels[0].Types);
+        Assert.Equal(["$(a.t)"], dynamic.Rels[0].DynamicTypes!.Select(d => d.ToString()));
+
         var error = Assert.Throws<CypherSyntaxException>(() => Parser.Parse("MATCH (n RETURN n"));
         Assert.IsAssignableFrom<GraphQLiteException>(error);
     }

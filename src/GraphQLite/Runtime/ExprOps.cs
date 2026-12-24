@@ -342,7 +342,7 @@ internal static class ExprOps
         if (target.IsNull) return Value.Null;
         if (target.Kind != ValueKind.Node) throw new CypherRuntimeException($"Label check requires a node, got {target.Kind}");
         if (!ctx.Store.NodeAlive(target.EntityId)) return Value.False;
-        return Value.FromBool(expr.Matches(ctx.Store, target.EntityId));
+        return Value.FromBool(expr.Matches(ctx, target.EntityId));
     }
 
     public static Value[] AsList(in Value v, string fn)

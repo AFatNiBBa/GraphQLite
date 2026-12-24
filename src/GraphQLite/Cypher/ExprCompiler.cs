@@ -88,9 +88,11 @@ internal sealed partial class Planner
                     var t = Compile(lc.Target, s);
                     if (lc.Expression is { } lexpr)
                     {
-                        var matcher = LabelMatcher.Compile(lexpr);
+                        ReadsLabels(lexpr);
+                        var matcher = LabelMatcher.Compile(lexpr, d => Dynamic(d, TokenKind.Label, s));
                         return ctx => ExprOps.LabelExpr(ctx, t(ctx), matcher);
                     }
+                    _labelsRead.UnionWith(lc.Labels);
                     var labels = lc.Labels.Select(l => new TokenRef(l, TokenKind.Label)).ToArray();
                     return ctx => ExprOps.HasLabels(ctx, t(ctx), labels);
                 }
@@ -126,6 +128,7 @@ internal sealed partial class Planner
                 {
                     if (AggSpec.Parse(fe.Name) != null)
                         throw new CypherSemanticException($"Invalid use of aggregating function {fe.Name}(...) in this context");
+                    if (fe.Name == "labels") _anyLabelRead = true;
                     var args = fe.Args.Select(x => Compile(x, s)).ToArray();
                     var f = Functions.Build(fe.Name, args) ?? throw new CypherSemanticException($"Unknown function '{fe.Name}'");
                     return f;
@@ -217,6 +220,8 @@ internal sealed partial class Planner
         }
         throw new CypherSemanticException($"Unsupported expression: {e.Text}");
     }
+
+    private DynamicTokens Dynamic(LabelDynamic d, TokenKind kind, CompileScope s) => new(Compile(d.Names, s), d.Any, kind, d.ToString());
 
     private static int Slot(string name, CompileScope s)
     {
@@ -525,11 +530,13 @@ internal sealed partial class Planner
                     {
                         if (n.Variable != null && !bound.Contains(n.Variable)) acc.Add(n.Variable);
                         if (n.Props != null) FreeVars(n.Props, bound, acc, skipAggregates);
+                        foreach (var x in n.LabelExprs) FreeVars(x, bound, acc, skipAggregates);
                     }
                     foreach (var r in part.Rels)
                     {
                         if (r.Variable != null && !bound.Contains(r.Variable)) acc.Add(r.Variable);
                         if (r.Props != null) FreeVars(r.Props, bound, acc, skipAggregates);
+                        foreach (var d in r.DynamicTypes ?? []) FreeVars(d.Names, bound, acc, skipAggregates);
                     }
                 }
                 if (ps.Where != null) FreeVars(ps.Where, bound, acc, skipAggregates);
