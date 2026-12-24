@@ -33,6 +33,12 @@ internal sealed class PipelineReads
     /// </summary>
     public readonly List<(string[] All, string[] Any)> Rescans = [];
 
+    /// <summary>
+    /// Properties that can be computed before the CREATE that writes them. It ends with the barrier: a row kept in
+    /// memory would refer to buffers used again for the next ones.
+    /// </summary>
+    public AheadProps? Ahead;
+
     public void Add(PipelineReads other)
     {
         Any |= other.Any;
@@ -143,6 +149,9 @@ internal sealed partial class Planner
     {
         switch (f.Name.ToLowerInvariant())
         {
+            case "rand" or "randomuuid":
+                _usesRandom = true;
+                break;
             case "labels":
                 _reads.Any = _reads.AllLabels = true;
                 break;
@@ -167,6 +176,109 @@ internal sealed partial class Planner
         IndexExpr i => IsPlain(i.Target, scope),
         _ => false,
     };
+
+    // ------------------------------------------------------------------ properties encoded ahead
+
+    /// <summary>What the subquery being planned can add to: its CREATE clauses may depend only on the outer row.</summary>
+    private AheadProps? _outerAhead;
+    /// <summary>The order in which the rows are computed changes the random numbers they get.</summary>
+    private bool _usesRandom;
+
+    /// <summary>The rows of the operator can be read before the previous ones are written: it does not read the graph.</summary>
+    private bool CanReadAhead(Operator op) => !_reads.Any && !_reads.Writes && RunsOnce(op) && !AtMostOneRow(op);
+
+    /// <summary>The slot where the properties can be found already encoded, or -1.</summary>
+    private int EncodeAhead(Expr props, PropsBuilder builder, Dictionary<string, int> scope)
+    {
+        if ((_reads.Ahead ?? _outerAhead) is not { } ahead || IsRandom(props)) return -1;
+        var vars = FreeVars(props);
+        if (vars.Count == 0 || !vars.All(v => scope.TryGetValue(v, out int s) && ahead.Slots.Contains(s))) return -1;
+        int slot = NewSlot();
+        ahead.Items.Add((builder, slot));
+        return slot;
+    }
+
+    /// <summary>Turns on the operators whose input is certainly read to the end before anybody sees a row.</summary>
+    private void EnableEncodeAhead(Operator root, bool returnsRows)
+    {
+        if (_usesRandom) return;
+        bool partial = returnsRows;
+        for (var op = root; op is UnaryOperator u; op = u.Input)
+        {
+            if (op is LimitOp) partial = true;
+            else if (op is AggregateOp or SortOp or EagerOp) partial = false;
+            else if (op is EncodeAheadOp e) e.Enabled = !partial;
+        }
+    }
+
+    /// <summary>
+    /// <c>CREATE (n:L) SET n = r</c> is <c>CREATE (n:L r)</c>: the properties are written once, together with the
+    /// node. Returns the two clauses without the assignments moved (null when no one is left), or null when there is
+    /// nothing to move.
+    /// </summary>
+    private static (CreateClause Create, SetClause? Set)? MoveSetIntoCreate(CreateClause create, SetClause set, Dictionary<string, int> scope)
+    {
+        var parts = create.Pattern;
+        int done = 0;
+        while (done < set.Items.Count)
+        {
+            var first = set.Items[done];
+            if (first.Target is not VarExpr target || scope.ContainsKey(target.Name)) break;
+            int end = done + 1;
+            Expr value;
+            if (first.Kind is SetKind.ReplaceMap or SetKind.MergeMap) value = first.Value!;
+            else if (first.Kind == SetKind.Property && first.Value != null)
+            {
+                var keys = new List<string> { first.Key! };
+                while (end < set.Items.Count && set.Items[end] is { Kind: SetKind.Property, Target: VarExpr t, Value: not null } it
+                    && t.Name == target.Name && !keys.Contains(it.Key!))
+                {
+                    keys.Add(it.Key!);
+                    end++;
+                }
+                value = new MapExpr(keys, set.Items[done..end].Select(it => it.Value!).ToList()) { Text = "" };
+            }
+            else break;
+            // the value must be the same before the entity exists
+            if (IsRandom(value) || !BoundIn(FreeVars(value), scope) || WithProps(parts, target.Name, value) is not { } moved) break;
+            parts = moved;
+            done = end;
+        }
+        if (done == 0) return null;
+        return (new CreateClause(parts), done == set.Items.Count ? null : new SetClause(set.Items[done..]));
+    }
+
+    /// <summary>The pattern with the properties of a node or relationship that has none, or null.</summary>
+    private static List<PatternPart>? WithProps(List<PatternPart> parts, string variable, Expr props)
+    {
+        for (int p = 0; p < parts.Count; p++)
+        {
+            var part = parts[p];
+            var nodes = part.Nodes;
+            var rels = part.Rels;
+            // a node can appear again, alone: the first one defines it
+            int i = nodes.FindIndex(n => n.Variable == variable), j = rels.FindIndex(r => r.Variable == variable);
+            if (i >= 0)
+            {
+                var n = nodes[i];
+                if (n.Props != null) return null;
+                nodes = [.. nodes];
+                nodes[i] = new NodePattern(n.Variable, n.Labels, props) { AnyLabels = n.AnyLabels, Residual = n.Residual, Dynamic = n.Dynamic };
+            }
+            else if (j >= 0)
+            {
+                var r = rels[j];
+                if (r.Props != null) return null;
+                rels = [.. rels];
+                rels[j] = new RelPattern(r.Variable, r.Types, props, r.Dir, r.VarLength, r.Min, r.Max) { DynamicTypes = r.DynamicTypes };
+            }
+            else continue;
+            List<PatternPart> res = [.. parts];
+            res[p] = new PatternPart(part.PathVariable, nodes, rels, part.Shortest);
+            return res;
+        }
+        return null;
+    }
 
     // ------------------------------------------------------------------ writes
 

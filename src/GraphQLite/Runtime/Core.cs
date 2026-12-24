@@ -21,20 +21,26 @@ internal sealed class TokenRef
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int Resolve(StoreTx store)
+    public int Resolve(StoreTx store) => _id is >= 0 and var id ? id : Resolve(store.G.TokensOf(_kind));
+
+    public int GetOrCreate(StoreTx store) => _id is >= 0 and var id ? id : GetOrCreate(store.G.TokensOf(_kind));
+
+    /// <param name="tokens">The table of our kind.</param>
+    public int Resolve(TokenTable tokens)
     {
         int id = _id;
         if (id >= 0) return id;
-        id = store.G.TokensOf(_kind).Lookup(Name);
+        id = tokens.Lookup(Name);
         if (id >= 0) _id = id;
         return id;
     }
 
-    public int GetOrCreate(StoreTx store)
+    /// <inheritdoc cref="Resolve(TokenTable)"/>
+    public int GetOrCreate(TokenTable tokens)
     {
         int id = _id;
         if (id >= 0) return id;
-        id = store.G.TokensOf(_kind).GetOrCreate(Name);
+        id = tokens.GetOrCreate(Name);
         _id = id;
         return id;
     }
@@ -72,6 +78,9 @@ internal sealed class ExecContext
     /// <summary>The caller's code is running (an element of <see cref="Streams"/> is being produced): it must not use this transaction.</summary>
     public bool Pulling;
     public readonly StatsCounter Stats = new();
+    private BinWriter? _props;
+    /// <summary>Scratch buffer for the properties of the entity being created.</summary>
+    public BinWriter PropsBuffer => _props ??= new BinWriter(1024);
     public HashSet<long>? PendingNodeDeletes;
     public readonly CancellationToken Cancellation;
     public readonly DatabaseOptions Options;

@@ -3,10 +3,10 @@ using GraphQLite.Storage;
 
 namespace GraphQLite.Runtime;
 
-internal delegate PropertyMap? PropsBuilder(ExecContext ctx);
-internal sealed record CreateNodeSpec(int Slot, TokenRef[] Labels, DynamicTokens[] Dynamic, PropsBuilder? Props);
-/// <summary>Either <c>Type</c> or <c>Dynamic</c> is null.</summary>
-internal sealed record CreateRelSpec(int Slot, int FromSlot, int ToSlot, TokenRef? Type, DynamicTokens? Dynamic, PropsBuilder? Props);
+/// <summary><c>Ahead</c> is the slot where an <see cref="EncodeAheadOp"/> may have left the properties, or -1.</summary>
+internal sealed record CreateNodeSpec(int Slot, TokenRef[] Labels, DynamicTokens[] Dynamic, PropsBuilder? Props, int Ahead);
+/// <summary>Either <c>Type</c> or <c>Dynamic</c> is null. For <c>Ahead</c> see <see cref="CreateNodeSpec"/>.</summary>
+internal sealed record CreateRelSpec(int Slot, int FromSlot, int ToSlot, TokenRef? Type, DynamicTokens? Dynamic, PropsBuilder? Props, int Ahead);
 internal sealed record PathSpec(int PathSlot, int[] NodeSlots, int[] RelSlots);
 
 internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, PathSpec[] paths)
@@ -28,11 +28,11 @@ internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, P
                 for (int i = 0; i < labels.Length; i++) labels[i] = n.Labels[i].GetOrCreate(store);
             }
             foreach (var d in n.Dynamic) labels = [.. labels ?? [], .. d.Resolve(ctx, create: true)];
-            var props = n.Props?.Invoke(ctx);
+            var props = Props(ctx, n.Props, n.Ahead, out int count);
             long id = store.CreateNode(labels, props);
             ctx.Stats.NodesCreated++;
             ctx.Stats.LabelsAdded += labels?.Distinct().Count() ?? 0;
-            ctx.Stats.PropertiesSet += props?.Count ?? 0;
+            ctx.Stats.PropertiesSet += count;
             row[n.Slot] = Value.FromNodeId(id);
         }
         foreach (var r in Rels)
@@ -41,13 +41,29 @@ internal sealed class CreateSpec(CreateNodeSpec[] nodes, CreateRelSpec[] rels, P
             var b = row[r.ToSlot];
             if (a.Kind != ValueKind.Node || b.Kind != ValueKind.Node)
                 throw new CypherRuntimeException("Failed to create relationship: endpoint node is null");
-            var props = r.Props?.Invoke(ctx);
+            var props = Props(ctx, r.Props, r.Ahead, out int count);
             long id = store.CreateRel(a.EntityId, b.EntityId, r.Type?.GetOrCreate(store) ?? r.Dynamic!.SingleType(ctx), props);
             ctx.Stats.RelationshipsCreated++;
-            ctx.Stats.PropertiesSet += props?.Count ?? 0;
+            ctx.Stats.PropertiesSet += count;
             row[r.Slot] = Value.FromRelId(id);
         }
         foreach (var p in Paths) row[p.PathSlot] = BuildPathOp.Build(ctx, p.NodeSlots, p.RelSlots);
+    }
+
+    /// <summary>The encoded properties, valid until the next call.</summary>
+    private static ReadOnlySpan<byte> Props(ExecContext ctx, PropsBuilder? props, int ahead, out int count)
+    {
+        count = 0;
+        if (props is null) return default;
+        if (ahead >= 0 && ctx.Row[ahead].Obj is EncodedProps e)
+        {
+            count = e.Count;
+            return e.Blob;
+        }
+        var w = ctx.PropsBuffer;
+        w.Reset();
+        count = props.Encode(ctx, w, ctx.Store.PropKeys, create: true);
+        return w.Written;
     }
 }
 
@@ -70,22 +86,6 @@ internal sealed class CompiledSetItem(SetKind kind, Eval target, TokenRef? key, 
 
 internal static class Mutations
 {
-    public static PropertyMap? BuildProps(ExecContext ctx, Value map)
-    {
-        if (map.IsNull) return null;
-        if (map.Kind != ValueKind.Map) throw new CypherRuntimeException($"Expected a map of properties, got {map.Kind}");
-        var m = map.MapItems;
-        if (m.Count == 0) return null;
-        var props = new PropertyMap(m.Count);
-        foreach (var kv in m)
-        {
-            if (kv.Value.IsNull) continue;
-            StoreTx.ValidatePropertyValue(kv.Value);
-            props.Append(ctx.Store.PropKeys.GetOrCreate(kv.Key), kv.Value);
-        }
-        return props.Count == 0 ? null : props;
-    }
-
     private static void SetProp(ExecContext ctx, in Value entity, int key, in Value v)
     {
         if (entity.Kind == ValueKind.Node) ctx.Store.SetNodeProp(entity.EntityId, key, v);

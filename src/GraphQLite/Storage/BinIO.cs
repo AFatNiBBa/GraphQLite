@@ -18,6 +18,10 @@ internal sealed class BinWriter
     public ReadOnlySpan<byte> Written => new(_buf, 0, _pos);
     public Span<byte> WrittenMutable => new(_buf, 0, _pos);
     public void Reset() => _pos = 0;
+    /// <summary>Drops what was written after <paramref name="length"/>.</summary>
+    public void Truncate(int length) => _pos = length;
+    /// <summary>The array behind <see cref="Written"/>: replaced when it grows.</summary>
+    public byte[] Buffer => _buf;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Span<byte> Reserve(int n)
@@ -138,6 +142,46 @@ internal sealed class BinWriter
             default:
                 throw new CypherRuntimeException($"Values of type {v.Kind} cannot be stored as properties");
         }
+    }
+}
+
+/// <summary>
+/// Appends a properties blob: [int len][int count][int keys[count]][int offsets[count]][values...]. Exactly
+/// <c>count</c> non-null values must be added.
+/// </summary>
+internal struct PropsEncoder
+{
+    private readonly BinWriter _w;
+    private readonly int _start, _count;
+    private int _i;
+
+    public PropsEncoder(BinWriter w, int count)
+    {
+        _w = w;
+        _start = w.Length;
+        _count = count;
+        w.WriteInt32(0);
+        w.WriteInt32(count);
+        w.Reserve(8 * count);
+    }
+
+    public void Add(int key, in Value v)
+    {
+        StoreTx.ValidatePropertyValue(v);
+        var head = _w.WrittenMutable[(_start + 8)..];
+        BinaryPrimitives.WriteInt32LittleEndian(head[(4 * _i)..], key);
+        BinaryPrimitives.WriteInt32LittleEndian(head[(4 * (_count + _i))..], _w.Length - _start);
+        _i++;
+        _w.WriteValue(v);
+    }
+
+    public readonly void End() => BinaryPrimitives.WriteInt32LittleEndian(_w.WrittenMutable[_start..], _w.Length - _start);
+
+    /// <summary>Forgets the blob; returns -1.</summary>
+    public readonly int Undo()
+    {
+        _w.Truncate(_start);
+        return -1;
     }
 }
 

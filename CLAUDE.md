@@ -82,6 +82,13 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
   - alla chiusura si aspetta sempre il produttore: il chiamante potrebbe chiudere subito dopo ciò che la sorgente legge
   - i risvegli passano dal thread pool, anche con `ToBlockingEnumerable()`: non è evitabile con un `Channel` (chi scrive su un channel pieno viene svegliato dal pool anche con `AllowSynchronousContinuations`, e chi si mette in attesa mentre il dato arriva pure)
   - `ctx.Pulling` non protegge da una sorgente che usa la transazione della query: gira anche fuori da `Next()`
+- Import: codifica delle proprietà su più thread (`Runtime/EncodeAhead.cs`). `EncodeAheadOp` legge qualche riga in anticipo (blocchi da 64) e la codifica nel thread pool; il blob arriva alla `CREATE` in uno slot nascosto (`CreateNodeSpec.Ahead`). Scrittura, id, token, indici, statistiche ed errori restano al thread che esegue, riga per riga e in ordine
+  - i worker non hanno lo store (`ExecContext.Store` è null: sta cambiando). Ciò che non sanno fare (chiave nuova, errore, entità da leggere) lo rifà la `CREATE`
+  - il planner lo mette solo se l'input non legge il grafo (`CanReadAhead`), anche sopra una `CALL { }` le cui `CREATE` dipendono dalla riga esterna; è attivo (`Enabled`) solo se nessuno può fermarsi prima o vedere le prime righe (niente `RETURN` di righe, `LIMIT`, `rand()`), perché la sorgente è codice del chiamante
+  - lo slot nascosto punta a buffer riusati: non deve sopravvivere a una barriera (`PipelineReads.Ahead` si azzera con lei)
+  - chi legge in anticipo deve rimettere in `ctx.Row` la riga lasciata dall'input prima di richiamarlo (`_inputRow`)
+  - le prime 64 righe passano dirette; sotto i 256 byte medi per riga il parallelismo si spegne
+  - `Planner.MoveSetIntoCreate` trasforma `CREATE (n) SET n = r` in una `CREATE` con le proprietà
 - Le proprietà di un'entità stanno in un blob unico: ogni scrittura lo decodifica e lo ricodifica tutto, quindi più proprietà vanno sempre applicate in memoria e scritte **una volta** (`StoreTx.ReplaceNodeProps` / `ReplaceRelProps`), mai con un `SetNodeProp` per chiave (era quadratico: 60 proprietà = 17× più lento). `SET n = mappa` / `+=` lo fanno sempre; `SET n.a = …, n.b = …` e `REMOVE n.a, n.b` solo se `Planner.CompileSetItems` può raggruppare (`CompiledSetItem.Group`): le assegnazioni sono sequenziali, quindi un valore che potrebbe leggere una proprietà già assegnata nel gruppo (`ReadsOnlyOther`) lo interrompe. Una funzione nuova va in `ValueFunctions` solo se non legge le proprietà delle entità che riceve
 - Le pagine private (copy-on-write, overlay, recovery) si allocano con `Pages.Alloc` / `Pages.Free`, che usano un pool: mai `NativeMemory` direttamente
 

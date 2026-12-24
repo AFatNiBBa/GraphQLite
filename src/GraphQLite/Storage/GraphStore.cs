@@ -840,29 +840,15 @@ internal sealed unsafe class StoreTx
 
     // ================================================================== properties
 
-    /// <summary>Blob format: [int len][int count][int keys[count]][int offsets[count]][values...].</summary>
+    /// <summary>Blob format: see <see cref="PropsEncoder"/>.</summary>
     private static byte[]? EncodeProps(PropertyMap? m)
     {
         if (m is null || m.Count == 0) return null;
-        int c = m.Count;
-        var w = new BinWriter(32 + 16 * c);
-        w.WriteInt32(0);
-        w.WriteInt32(c);
-        var keys = m.Keys;
-        foreach (var k in keys) w.WriteInt32(k);
-        int offPos = w.Length;
-        w.Reserve(4 * c);
-        var offsets = new int[c];
-        var vals = m.Values;
-        for (int i = 0; i < c; i++)
-        {
-            offsets[i] = w.Length;
-            w.WriteValue(vals[i]);
-        }
-        var bytes = w.WrittenMutable;
-        for (int i = 0; i < c; i++) BinaryPrimitives.WriteInt32LittleEndian(bytes[(offPos + 4 * i)..], offsets[i]);
-        BinaryPrimitives.WriteInt32LittleEndian(bytes, bytes.Length);
-        return bytes.ToArray();
+        var w = new BinWriter(32 + 16 * m.Count);
+        var blob = new PropsEncoder(w, m.Count);
+        for (int i = 0; i < m.Count; i++) blob.Add(m.Keys[i], m.Values[i]);
+        blob.End();
+        return w.Written.ToArray();
     }
 
     private static Value GetProp(ReadOnlySpan<byte> blob, int key)
@@ -985,15 +971,18 @@ internal sealed unsafe class StoreTx
         }
     }
 
-    public long CreateNode(int[]? labels, PropertyMap? props)
+    /// <param name="labels">Label tokens, possibly repeated.</param>
+    /// <param name="props">Encoded properties (<see cref="PropsEncoder"/>), empty when there are none.</param>
+    public long CreateNode(int[]? labels, ReadOnlySpan<byte> props)
     {
         long id = NewNodeId();
         labels = labels is { Length: > 0 } ? labels.Distinct().Order().ToArray() : null;
         var cat = Catalog;
-        if (labels != null && props != null && cat.Indexes.Length > 0)
-            foreach (var l in labels)
+        bool indexed = labels != null && !props.IsEmpty && cat.Indexes.Length > 0;
+        if (indexed)
+            foreach (var l in labels!)
                 foreach (var ix in cat.ForLabel(l))
-                    if (props.TryGet(ix.Key, out var v)) CheckUnique(ix, v, id);
+                    if (ix.Unique && GetProp(props, ix.Key) is { IsNull: false } v) CheckUnique(ix, v, id);
         var h = HW;
         if (id >= h->NodeHigh) h->NodeHigh = id + 1;
         h->NodeCount++;
@@ -1001,10 +990,9 @@ internal sealed unsafe class StoreTx
         *n = default;
         n->Flags = NodeRec.InUse;
         if (labels != null) WriteLabels(id, labels);
-        var data = EncodeProps(props);
-        if (data != null)
+        if (!props.IsEmpty)
         {
-            long pa = StoreBlob(data);
+            long pa = StoreBlob(props);
             NW(id)->Props = pa;
         }
         if (labels != null)
@@ -1013,9 +1001,9 @@ internal sealed unsafe class StoreTx
             foreach (var l in labels)
             {
                 SetLabelBit(l, id, true);
-                if (props is null) continue;
+                if (!indexed) continue;
                 foreach (var ix in cat.ForLabel(l))
-                    if (props.TryGet(ix.Key, out var v)) IndexAdd(ix, v, id, w ??= new BinWriter(64));
+                    if (GetProp(props, ix.Key) is { IsNull: false } v) IndexAdd(ix, v, id, w ??= new BinWriter(64));
             }
         }
         return id;
@@ -1248,15 +1236,15 @@ internal sealed unsafe class StoreTx
         }
     }
 
-    public long CreateRel(long src, long dst, int type, PropertyMap? props)
+    /// <param name="props">Encoded properties (<see cref="PropsEncoder"/>), empty when there are none.</param>
+    public long CreateRel(long src, long dst, int type, ReadOnlySpan<byte> props)
     {
         if (!NodeAlive(src) || !NodeAlive(dst)) throw new CypherRuntimeException("Cannot create a relationship to a deleted node");
         long id = NewRelId();
         var h = HW;
         if (id >= h->RelHigh) h->RelHigh = id + 1;
         h->RelCount++;
-        var data = EncodeProps(props);
-        long pa = data is null ? 0 : StoreBlob(data);
+        long pa = props.IsEmpty ? 0 : StoreBlob(props);
         var r = RW(id);
         r->Flags = RelRec.InUse;
         r->Type = type;

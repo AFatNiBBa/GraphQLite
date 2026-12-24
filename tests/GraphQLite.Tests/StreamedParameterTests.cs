@@ -66,12 +66,13 @@ public class StreamedParameterTests : IDisposable
     {
         using var tx = _db.BeginTransaction();
         long max = 0;
-        // the store of the transaction already holds the previous rows when the next one is requested
-        var s = new Source(100, i => max = Math.Max(max, i - tx.Store.NodeCount));
+        // when a row is requested the store of the transaction already holds the previous ones, except for a small
+        // block whose properties may be encoded ahead (EncodeAheadOp)
+        var s = new Source(1000, i => max = Math.Max(max, i - tx.Store.NodeCount));
         tx.Execute(query, P(s.Items()));
         tx.Commit();
-        Assert.True(max <= 0, $"{max} rows were read ahead");
-        Assert.Equal(4950L, _db.Execute("MATCH (x:X) RETURN sum(x.i)").Scalar<long>());
+        Assert.True(max <= 64, $"{max} rows were read ahead");
+        Assert.Equal(499_500L, _db.Execute("MATCH (x:X) RETURN sum(x.i)").Scalar<long>());
         Assert.Equal(1, s.Disposed);
     }
 

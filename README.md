@@ -356,6 +356,11 @@ db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } I
 
 - Su 2 milioni di nodi: ~1,15 M righe/s con un picco di 19 MB di memoria gestita, contro ~570 k righe/s e 695 MB
   raccogliendo prima la sequenza in una lista.
+- Se le righe sono larghe (oltre ~256 byte di proprietà) e vengono solo create (`CREATE (n:L) SET n = r`, anche dentro
+  `CALL { … } IN TRANSACTIONS`), le proprietà si codificano su più thread: con 60 valori per riga l'import in memoria
+  richiede circa il 40% del tempo. La sequenza viene letta sempre dal thread della query, ma fino a un migliaio di
+  righe prima che vengano scritte. Con `RETURN` di righe, `LIMIT` o `rand()` non succede;
+  `MaxDegreeOfParallelism = 1` lo disattiva.
 - La sequenza viene letta una volta sola e chiusa (`Dispose`) alla fine della query, anche se la query si ferma prima
   (`LIMIT`, errore, cursore chiuso). Se è la sequenza a lanciare un'eccezione, la query viene annullata (i lotti già
   committati da `IN TRANSACTIONS` restano).

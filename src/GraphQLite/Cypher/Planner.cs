@@ -93,6 +93,7 @@ internal sealed partial class Planner
     {
         var (root, columns, slots) = PlanBody(q, null);
         if (!_isWrite) root = Parallelize(root, slots);
+        else EnableEncodeAhead(root, columns.Length > 0);
         var names = new string[_params.Count];
         foreach (var kv in _params) names[kv.Value] = kv.Key;
         return new PlannedQuery
@@ -118,6 +119,14 @@ internal sealed partial class Planner
         for (int i = 0; i < clauses.Count; i++)
         {
             var clause = clauses[i];
+            if (clause is CreateClause create && i + 1 < clauses.Count && clauses[i + 1] is SetClause set
+                && MoveSetIntoCreate(create, set, scope) is var (merged, rest))
+            {
+                clause = merged;
+                clauses = [.. clauses]; // the AST can be planned again
+                if (rest != null) clauses[i + 1] = rest;
+                else clauses.RemoveAt(i + 1);
+            }
             bool last = i == clauses.Count - 1;
             switch (clause)
             {
@@ -219,8 +228,15 @@ internal sealed partial class Planner
             case CreateClause c:
                 {
                     op = BeforeCreate(op, c.Pattern, scope);
+                    bool ahead = _reads.Ahead is null && CanReadAhead(op);
+                    if (ahead) _reads.Ahead = new AheadProps([.. scope.Values]);
                     MarkWrite();
                     var spec = BuildCreateSpec(c.Pattern, new HashSet<string>(scope.Keys), scope, false);
+                    if (ahead)
+                    {
+                        if (_reads.Ahead!.Items.Count > 0) op = new EncodeAheadOp(op, _reads.Ahead);
+                        else _reads.Ahead = null;
+                    }
                     return new CreateOp(op, spec);
                 }
             case MergeClause mc:
@@ -317,7 +333,17 @@ internal sealed partial class Planner
         Operator innerOp = null!;
         string[] cols = [];
         int[] slots = [];
+        // after a read there will be a barrier between the outer rows and the subquery
+        var outerAhead = _outerAhead;
+        var ahead = _reads.Any ? null : _reads.Ahead ?? (CanReadAhead(op) ? new AheadProps([.. scope.Values]) : outerAhead);
+        _outerAhead = ahead;
         var innerReads = Nested(() => (innerOp, cols, slots) = PlanBody(sq.Query, inner));
+        _outerAhead = outerAhead;
+        if (ahead is { Items.Count: > 0 } && ahead != _reads.Ahead && ahead != outerAhead)
+        {
+            op = new EncodeAheadOp(op, ahead);
+            _reads.Ahead = ahead;
+        }
         bool innerWrites = _isWrite;
         _isWrite |= wasWrite;
         if (sq.InTransactions && !innerWrites) { /* allowed, just batching */ }
@@ -1072,7 +1098,8 @@ internal sealed partial class Planner
                 var dynamic = (n.Dynamic ?? []).Select(d => Dynamic(d, TokenKind.Label, new CompileScope(scope))).ToArray();
                 if (!scope.TryGetValue(name, out var slot)) scope[name] = slot = NewSlot();
                 var props = n.Props is null ? null : CompileProps(n.Props, scope);
-                nodes.Add(new CreateNodeSpec(slot, n.Labels.Distinct().Select(x => new TokenRef(x, TokenKind.Label)).ToArray(), dynamic, props));
+                int ahead = props is null || merge ? -1 : EncodeAhead(n.Props!, props, scope);
+                nodes.Add(new CreateNodeSpec(slot, n.Labels.Distinct().Select(x => new TokenRef(x, TokenKind.Label)).ToArray(), dynamic, props, ahead));
             }
             for (int i = 0; i < part.Rels.Count; i++)
             {
@@ -1093,8 +1120,9 @@ internal sealed partial class Planner
                 if (r.Dir == Direction.In) (fromSlot, toSlot) = (toSlot, fromSlot);
                 if (!scope.TryGetValue(name, out var slot)) scope[name] = slot = NewSlot();
                 var props = r.Props is null ? null : CompileProps(r.Props, scope);
+                int ahead = props is null || merge ? -1 : EncodeAhead(r.Props!, props, scope);
                 rels.Add(new CreateRelSpec(slot, fromSlot, toSlot, r.Types.Count > 0 ? new TokenRef(r.Types[0], TokenKind.RelType) : null,
-                    r.DynamicTypes is [var type] ? Dynamic(type, TokenKind.RelType, new CompileScope(scope)) : null, props));
+                    r.DynamicTypes is [var type] ? Dynamic(type, TokenKind.RelType, new CompileScope(scope)) : null, props, ahead));
             }
             if (part.PathVariable != null)
             {
@@ -1105,28 +1133,18 @@ internal sealed partial class Planner
         return new CreateSpec(nodes.ToArray(), rels.ToArray(), paths.ToArray());
     }
 
-    /// <summary>Literal maps compile straight into a PropertyMap builder (no intermediate dictionary per row).</summary>
     private PropsBuilder CompileProps(Expr props, Dictionary<string, int> scope)
     {
-        if (props is MapExpr m)
-        {
-            var keys = m.Keys.Select(k => new TokenRef(k, TokenKind.PropKey)).ToArray();
-            var vals = m.Values.Select(v => Compile(v, scope)).ToArray();
-            return ctx =>
-            {
-                PropertyMap? pm = null;
-                for (int i = 0; i < keys.Length; i++)
-                {
-                    var v = vals[i](ctx);
-                    if (v.IsNull) continue;
-                    StoreTx.ValidatePropertyValue(v);
-                    (pm ??= new PropertyMap(keys.Length)).Set(keys[i].GetOrCreate(ctx.Store), v);
-                }
-                return pm;
-            };
-        }
-        var e = Compile(props, scope);
-        return ctx => Mutations.BuildProps(ctx, e(ctx));
+        if (props is MapExpr m && m.Keys.Distinct().Count() == m.Keys.Count)
+            return new LiteralProps(m.Keys.Select(k => new TokenRef(k, TokenKind.PropKey)).ToArray(), m.Values.Select(v => Compile(v, scope)).ToArray());
+        ReadsCopied(props, scope);
+        return new MapProps(Compile(props, scope));
+    }
+
+    /// <summary>A value used as a map of properties may be an entity, whose properties are copied.</summary>
+    private void ReadsCopied(Expr value, Dictionary<string, int> scope)
+    {
+        if (value is VarExpr) ReadsProp(value, null, scope);
     }
 
     private Operator PlanMerge(Operator op, Dictionary<string, int> scope, MergeClause mc)
@@ -1220,7 +1238,13 @@ internal sealed partial class Planner
             {
                 DynamicLabels = (it.DynamicLabels ?? []).Select(d => Dynamic(d, TokenKind.Label, new CompileScope(scope))).ToArray(),
             },
-            _ => new CompiledSetItem(it.Kind, target, null, Compile(it.Value!, scope), null),
+            _ => CopyMap(),
         };
+
+        CompiledSetItem CopyMap()
+        {
+            ReadsCopied(it.Value!, scope);
+            return new CompiledSetItem(it.Kind, target, null, Compile(it.Value!, scope), null);
+        }
     }
 }
