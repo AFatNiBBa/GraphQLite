@@ -147,12 +147,19 @@ internal sealed unsafe class SegmentedSpace : IDisposable
         }
     }
 
-    public void Flush()
+    public void Flush() => Flush(0, long.MaxValue);
+
+    /// <summary>Makes the pages in [<paramref name="from"/>, <paramref name="to"/>) durable (and maybe others).</summary>
+    public void Flush(long from, long to)
     {
         if (_file is null) return;
-        foreach (var v in _views) v.Flush();
+        for (int k = 0; k < _views.Count; k++)
+            if (SegStart(k) < to && SegStart(k) + SegPages(k) > from) _views[k].Flush();
         _file.Flush(true);
     }
+
+    /// <summary>Test hook: what the operating system has of the file, flushed or not.</summary>
+    internal byte[] FileImage() => Pager.FileImage(_file!.SafeFileHandle);
 
     public void Dispose()
     {
@@ -226,7 +233,8 @@ internal sealed class PageTable<T>
 /// Page manager with multi-version concurrency:
 /// <list type="bullet">
 /// <item>a write transaction modifies private copies of pages (<see cref="WriteTx"/>);</item>
-/// <item>commit appends the page images to the WAL and publishes them as new versions in an overlay;</item>
+/// <item>commit appends the page images to the WAL and publishes them as new versions in an overlay (the new pages of a
+/// big commit go straight to the base instead);</item>
 /// <item>readers see the newest version not newer than their snapshot, falling back to the base image;</item>
 /// <item>checkpoint copies the newest versions into the base (memory-mapped files) and truncates the WAL.</item>
 /// </list>
@@ -334,6 +342,76 @@ internal sealed unsafe class Pager : IDisposable
         return Spaces[(int)s].PagePtr(page);
     }
 
+    /// <summary>
+    /// New data pages in one commit above which they go straight to the data file (<see cref="WriteDirect"/>). It
+    /// costs a flush, so small commits only write to the WAL.
+    /// </summary>
+    internal int DirectPages = 1024;
+
+    /// <summary>
+    /// Test hook: called after every step that changes the files, or makes them durable, with the name of the file
+    /// that became durable or null.
+    /// </summary>
+    internal Action<string?>? AfterFileStep;
+    internal static readonly string[] FileNames = ["data", "nodes", "rels", "wal"];
+    internal byte[] FileImage(int file) => file < 3 ? Spaces[file].FileImage() : _wal!.FileImage();
+
+    internal static byte[] FileImage(Microsoft.Win32.SafeHandles.SafeFileHandle file)
+    {
+        var image = new byte[RandomAccess.GetLength(file)];
+        for (int n = 0, read; n < image.Length && (read = RandomAccess.Read(file, image.AsSpan(n), n)) > 0;) n += read;
+        return image;
+    }
+
+    /// <summary>
+    /// Copies the new pages of a big commit into the data file and makes them durable, instead of writing them to the
+    /// WAL now and to the file at the checkpoint. The commit happens later, with a WAL frame that has only the other
+    /// pages: until then the new ones are above <c>DataPageHigh</c>, where nobody looks. Pages taken from the free
+    /// list are not new: older snapshots may still read them.
+    /// <para>
+    /// If the commit fails the file is left with garbage above <c>DataPageHigh</c>, perhaps not even durable: whoever
+    /// uses those pages next must not rely on their content (<see cref="PreviousImage"/>).
+    /// </para>
+    /// </summary>
+    /// <returns>True when the pages were written: they need no frame and no version.</returns>
+    private bool WriteDirect(List<(long Key, nint Ptr)> dirty, long high)
+    {
+        if (high == 0) return false; // the header itself does not exist yet
+        long from = long.MaxValue, to = 0;
+        var pages = new List<(long Page, nint Ptr)>();
+        foreach (var (key, ptr) in dirty)
+        {
+            if (!IsNew(key, high)) continue;
+            pages.Add((key, ptr)); // the data space is 0: its keys are the page numbers
+            from = Math.Min(from, key);
+            to = Math.Max(to, key + 1);
+        }
+        if (pages.Count < DirectPages) return false;
+        var data = Spaces[(int)Space.Data];
+        data.EnsurePages(to); // safe with active readers: they never reach pages above the header of their snapshot
+        const int block = 256;
+        Parallel.For(0, (pages.Count + block - 1) / block, b =>
+        {
+            int end = Math.Min(pages.Count, (b + 1) * block);
+            for (int i = b * block; i < end; i++) Pages.Copy((byte*)pages[i].Ptr, data.PagePtr(pages[i].Page));
+        });
+        AfterFileStep?.Invoke(null);
+        // before the frame, whatever the SyncMode: a power loss could keep the frame and lose the pages
+        data.Flush(from, to);
+        AfterFileStep?.Invoke("data");
+        return true;
+    }
+
+    /// <summary>True for a data page that no commit has used yet; <paramref name="high"/> is the last committed DataPageHigh.</summary>
+    private static bool IsNew(long key, long high) => key >> 56 == (long)Space.Data && key >= high;
+
+    /// <summary>
+    /// Image the WAL delta of a page is computed against. For a new page it is a page of zeros, not what the file
+    /// contains: it could be garbage that would not be the same after a power loss.
+    /// </summary>
+    private nint PreviousImage(long key, long high) =>
+        IsNew(key, high) ? (nint)Pages.Zero : (nint)Read((Space)(key >> 56), key & PageMask, long.MaxValue);
+
     private void Publish(long seq, long key, nint ptr)
     {
         var table = _overlay[(int)(key >> 56)];
@@ -353,9 +431,19 @@ internal sealed unsafe class Pager : IDisposable
     {
         if (dirty.Count == 0) return;
         long seq = _committedSeq + 1;
-        _wal?.Append(seq, dirty, key => (nint)Read((Space)(key >> 56), key & PageMask, long.MaxValue));
-        foreach (var (key, ptr) in dirty) Publish(seq, key, ptr);
-        Interlocked.Add(ref _overlayBytes, (long)dirty.Count * Pages.Size);
+        long high = ((Header*)Read(Space.Data, 0, long.MaxValue))->DataPageHigh;
+        var logged = dirty;
+        bool direct = WriteDirect(dirty, high);
+        if (direct) logged = dirty.FindAll(d => !IsNew(d.Key, high));
+        _wal?.Append(seq, logged, key => PreviousImage(key, high));
+        AfterFileStep?.Invoke(null);
+        if (direct)
+        {
+            foreach (var (key, ptr) in dirty)
+                if (IsNew(key, high)) Pages.Free((byte*)ptr);
+        }
+        foreach (var (key, ptr) in logged) Publish(seq, key, ptr);
+        Interlocked.Add(ref _overlayBytes, (long)logged.Count * Pages.Size);
         Volatile.Write(ref _committedSeq, seq);
         if (!_groupSync) Volatile.Write(ref _visibleSeq, seq);
     }
@@ -419,6 +507,7 @@ internal sealed unsafe class Pager : IDisposable
         {
             BeforeGroupSync?.Invoke();
             _wal!.Sync();
+            AfterFileStep?.Invoke("wal");
             Interlocked.Increment(ref _syncs);
             synced = true;
         }
@@ -443,7 +532,11 @@ internal sealed unsafe class Pager : IDisposable
     {
         if (_overlayKeys.Count == 0) return;
         if (_groupSync) WaitDurable(CommittedSeq);
-        else _wal?.Sync();
+        else if (_wal != null)
+        {
+            _wal.Sync();
+            AfterFileStep?.Invoke("wal");
+        }
         foreach (var key in _overlayKeys)
         {
             var space = Spaces[(int)(key >> 56)];
@@ -462,8 +555,14 @@ internal sealed unsafe class Pager : IDisposable
     public void FlushAndTruncateWal()
     {
         if (_wal is null) return;
-        foreach (var s in Spaces) s.Flush();
+        AfterFileStep?.Invoke(null);
+        for (int i = 0; i < Spaces.Length; i++)
+        {
+            Spaces[i].Flush();
+            AfterFileStep?.Invoke(FileNames[i]);
+        }
         _wal.Truncate();
+        AfterFileStep?.Invoke("wal");
     }
 
     private void Recover()
@@ -642,6 +741,8 @@ internal sealed unsafe class Wal : IDisposable
     private const uint MagicV3 = 0x334C4157; // "WAL3": still replayed (its CRC did not cover the page count)
     private const int HeaderSize = 24;     // magic, page count, seq, crc, body length
     private const ushort FullPage = 0xFFFF;
+    /// <summary>Flag of the number of ranges: they apply to a page of zeros instead of the previous image.</summary>
+    private const ushort FromZero = 0x8000;
     private const int MergeGap = 16;
     // positional I/O on a raw handle: frames are appended under the writer gate while a group-commit leader may be
     // fsyncing from another thread, which a FileStream (with its own position and buffer) would not allow
@@ -666,6 +767,9 @@ internal sealed unsafe class Wal : IDisposable
 
     public long Length => Volatile.Read(ref _end);
 
+    /// <summary>Test hook: what the operating system has of the file, flushed or not.</summary>
+    internal byte[] FileImage() => Pager.FileImage(_file);
+
     public static Wal Open(string path, SyncMode sync)
     {
         try
@@ -678,7 +782,7 @@ internal sealed unsafe class Wal : IDisposable
         }
     }
 
-    /// <summary>Appends the delta of every dirty page against its previous committed image.</summary>
+    /// <summary>Appends the delta of every dirty page against its previous committed image (<see cref="Pages.Zero"/> when it has none).</summary>
     public void Append(long seq, List<(long Key, nint Ptr)> pages, Func<long, nint> previous)
     {
         var w = _body;
@@ -687,7 +791,8 @@ internal sealed unsafe class Wal : IDisposable
         foreach (var (key, ptr) in pages)
         {
             var cur = new ReadOnlySpan<byte>((byte*)ptr, Pages.Size);
-            var old = new ReadOnlySpan<byte>((byte*)previous(key), Pages.Size);
+            nint prev = previous(key);
+            var old = new ReadOnlySpan<byte>((byte*)prev, Pages.Size);
             int n = 0, total = 0;
             bool full = false;
             int i = 0;
@@ -725,7 +830,7 @@ internal sealed unsafe class Wal : IDisposable
                 w.WriteBytes(cur);
                 continue;
             }
-            BinaryPrimitivesWriteU16(w, (ushort)n);
+            BinaryPrimitivesWriteU16(w, (ushort)(prev == (nint)Pages.Zero ? n | FromZero : n));
             for (int k = 0; k < n; k++)
             {
                 BinaryPrimitivesWriteU16(w, (ushort)segs[k].Off);
@@ -814,7 +919,8 @@ internal sealed unsafe class Wal : IDisposable
                 }
                 else
                 {
-                    Pages.Copy((byte*)current(key), img);
+                    Pages.Copy((n & FromZero) != 0 ? Pages.Zero : (byte*)current(key), img);
+                    n &= FromZero - 1;
                     for (int k = 0; k < n; k++)
                     {
                         int off = BinaryPrimitives.ReadUInt16LittleEndian(body.AsSpan(p));
@@ -853,6 +959,7 @@ internal sealed unsafe class Wal : IDisposable
                 p += Pages.Size;
                 continue;
             }
+            n &= FromZero - 1;
             for (int k = 0; k < n; k++)
             {
                 if (body.Length - p < 4) return false;

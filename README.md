@@ -110,13 +110,17 @@ Un database è una **directory**:
 - Il **checkpoint** (automatico oltre `CheckpointThresholdBytes`, 256 MB, oppure con `db.Checkpoint()`) copia le versioni più
   recenti nei file mappati, li sincronizza su disco e tronca il WAL. Esclude i lettori solo per il tempo della copia in
   memoria.
+- **Scrittura diretta** nei commit grandi (almeno 8 MB di pagine nuove, tipico degli import): le pagine mai usate prima vanno
+  subito nel file dati, sincronizzate prima del frame del WAL che convalida il commit. Si scrivono una volta sola invece di
+  due e non restano in memoria fino al checkpoint: un import da 600 MB in una transazione richiede circa metà del tempo o
+  meno, e un terzo della memoria.
 - **WAL a delta**: per ogni pagina si registrano solo gli intervalli di byte cambiati (o l'immagine intera se è cambiata
   più di metà pagina). I frame hanno CRC32C hardware su intestazione e corpo. In recovery una coda troncata o
   incoerente viene scartata. Il replay è
   idempotente byte per byte, quindi è corretto anche dopo un checkpoint interrotto a metà.
 - `SyncMode`: `Off`, `Normal` (default) oppure `Full`:
   - con `Normal` il commit fa flush verso il sistema operativo. Dopo un power loss si possono perdere gli ultimi commit,
-    ma il database non si corrompe, perché i file dati vengono scritti solo dopo il fsync del WAL;
+    ma il database non si corrompe, perché le pagine esistenti dei file dati cambiano solo dopo il fsync del WAL;
   - con `Full` un commit ritorna solo dopo il fsync del WAL. I commit che arrivano insieme condividono un solo fsync
     (**group commit**: gli scrittori accodano i frame in memoria e il primo che aspetta li scrive e sincronizza tutti),
     e gli altri vedono un commit solo quando è durevole.

@@ -11,13 +11,6 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - sottoquery `CALL { }` e rami interni non raggiungibili con `WithInput`;
   - `LIMIT` senza `ORDER BY` (lo scan sequenziale si ferma dopo poche righe: si potrebbe partire sequenziali e passare al gather solo oltre una soglia di righe consumate).
 - **`SET` di una sola proprietà su nodi larghi.** Anche per una proprietà si decodificano e ricodificano tutte (stringhe comprese). Si potrebbero copiare i byte degli altri valori così come sono, o scrivere sul posto se il nuovo valore occupa gli stessi byte. Da misurare: con poche proprietà il guadagno è probabilmente nullo.
-- **Import: pagine nuove scritte direttamente nei file, senza passare dal WAL.** Oggi i dati si scrivono due volte (693 MB di WAL, poi ~740 MB nei file): WAL e checkpoint costano ~2,3 s su 8,4, guadagno stimato 1–1,5 s e meno memoria nell'overlay. Sequenza: pagine nuove nei file → flush dei file → frame nel WAL con le sole pagine già esistenti (intestazione, record, indici), che rende valido il commit. Prima di quel frame le pagine sono oltre `DataPageHigh`, quindi ignorate. Vincoli:
-  - il flush prima del frame serve **anche** in `SyncMode.Normal`: altrimenti dopo un blackout un commit valido può puntare a pagine mai scritte;
-  - solo pagine prese da `DataPageHigh`, mai dalla lista libera: quelle riciclate possono essere lette da snapshot aperti, e i frame vecchi del WAL verrebbero riapplicati sopra;
-  - una transazione annullata lascia dati sporchi oltre `DataPageHigh`, e i delta del WAL si calcolano sul contenuto precedente: chi riusa quelle pagine deve salvarle intere (o vanno azzerate in modo durevole);
-  - i file crescono con i lettori attivi (oggi solo al checkpoint, in esclusiva): verificare `EnsurePages`;
-  - costa un flush per commit: solo oltre una soglia di pagine nuove (qualche MB), il resto continua come oggi;
-  - prima di iniziare servono test che simulino il blackout in ogni punto della sequenza.
 - **Scritture.** Restano su un solo thread (scrittore esclusivo). Un'eventuale parallelizzazione riguarderebbe solo la parte di lettura che precede una barriera `Eager`, calcolata in parallelo e poi applicata in sequenza.
 
 ## Non da fare (già valutate)
