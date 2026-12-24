@@ -89,6 +89,11 @@ internal sealed unsafe class GraphStore : IDisposable
     public readonly TokenTable RelTypes = new();
     public readonly TokenTable PropKeys = new();
     private readonly ConcurrentDictionary<long, Catalog> _catalogs = new();
+    /// <summary>
+    /// Shapes of the entities returned last, by hash of their keys. An entry is just replaced by another one with the
+    /// same place: entities that are all different cannot make it grow.
+    /// </summary>
+    private readonly PropsShape?[] _shapes = new PropsShape?[1024];
 
     /// <summary>
     /// Next node / relationship id. Ids are handed out here rather than from the header page, so that concurrent
@@ -160,6 +165,20 @@ internal sealed unsafe class GraphStore : IDisposable
         c = Catalog.Decode(tx.BlobSpan(addr));
         _catalogs[addr] = c;
         return c;
+    }
+
+    /// <summary>The shape of the entities with these properties, in this order.</summary>
+    internal PropsShape ShapeOf(ReadOnlySpan<int> keys)
+    {
+        uint h = (uint)keys.Length;
+        foreach (int k in keys) h = (System.Numerics.BitOperations.RotateLeft(h, 5) ^ (uint)k) * 0x9E3779B1;
+        ref var entry = ref _shapes[h >> 22];
+        var shape = Volatile.Read(ref entry);
+        if (shape != null && keys.SequenceEqual(shape.Ids)) return shape;
+        var ids = keys.ToArray();
+        shape = new PropsShape(ids, Array.ConvertAll(ids, PropKeys.Name));
+        Volatile.Write(ref entry, shape);
+        return shape;
     }
 
     public void Dispose() => Pager.Dispose();
@@ -904,6 +923,18 @@ internal sealed unsafe class StoreTx
         return d;
     }
 
+    /// <summary>The properties as the caller of a query sees them.</summary>
+    private EntityProps Props(long addr)
+    {
+        if (addr == 0) return EntityProps.Empty;
+        var blob = BlobSpan(addr);
+        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
+        var offsets = MemoryMarshal.Cast<byte, int>(blob.Slice(8 + 4 * c, 4 * c));
+        var values = new Value[c];
+        for (int i = 0; i < values.Length; i++) values[i] = new SpanReader(blob, offsets[i]).ReadValue();
+        return new EntityProps(G.ShapeOf(MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c))), values);
+    }
+
     private long ReplaceProps(long oldAddr, PropertyMap? m)
     {
         var data = EncodeProps(m);
@@ -1358,16 +1389,16 @@ internal sealed unsafe class StoreTx
 
     public Node MaterializeNode(long id)
     {
-        if (!NodeAlive(id)) return new Node(id, Array.Empty<string>(), new Dictionary<string, Value>());
+        if (!NodeAlive(id)) return new Node(id, Array.Empty<string>(), EntityProps.Empty);
         var labels = NodeLabels(id);
-        return new Node(id, Array.ConvertAll(labels, Labels.Name), PropsDict(NR(id)->Props));
+        return new Node(id, Array.ConvertAll(labels, Labels.Name), Props(NR(id)->Props));
     }
 
     public Relationship MaterializeRel(long id)
     {
-        if ((ulong)id >= (ulong)RelHigh) return new Relationship(id, "", -1, -1, new Dictionary<string, Value>());
+        if ((ulong)id >= (ulong)RelHigh) return new Relationship(id, "", -1, -1, EntityProps.Empty);
         var r = RR(id);
-        return new Relationship(id, RelTypes.Name(r->Type), r->Src, r->Dst, (r->Flags & RelRec.InUse) != 0 ? PropsDict(r->Props) : new());
+        return new Relationship(id, RelTypes.Name(r->Type), r->Src, r->Dst, (r->Flags & RelRec.InUse) != 0 ? Props(r->Props) : EntityProps.Empty);
     }
 }
 

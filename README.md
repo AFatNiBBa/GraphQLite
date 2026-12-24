@@ -416,8 +416,8 @@ await foreach (var record in cursore) Console.WriteLine(record[0]);
   sequenziale, perché si ferma dopo poche righe. Le modifiche si
   applicano sempre su un solo thread, e una query che modifica le righe mentre le legge (`MATCH (n:N) SET n.x = 1`)
   resta tutta sequenziale, come le transazioni concorrenti (`BeginConcurrentTransaction`).
-- Restituire molti nodi interi (`RETURN n`) costa soprattutto allocazioni: ogni nodo materializzato ha il suo
-  dizionario delle proprietà.
+- Restituire molti nodi interi (`RETURN n`) costa soprattutto allocazioni: ogni nodo restituito ha i suoi valori
+  e le sue label (i nomi delle proprietà sono condivisi tra i nodi che hanno le stesse).
 - Le date sono limitate agli anni 1–9999 e la precisione temporale è di 100 ns (tick .NET).
 - Gli indici coprono una sola proprietà (niente indici compositi o full-text).
 - Una transazione di scrittura tiene in memoria le pagine che modifica: per import molto grandi usare
