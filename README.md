@@ -211,8 +211,9 @@ Le tecniche principali:
   sono identici all'esecuzione sequenziale (a parte l'arrotondamento delle somme di float). Vale per le aggregazioni,
   per `ORDER BY` (ordinamento o top-N per intervallo, poi fusione) e per le query che restituiscono righe (filtri,
   espansioni, proiezioni, `DISTINCT`, `SKIP`, `UNION`): lì i worker restano pochi intervalli avanti rispetto a chi legge
-  il risultato, che arriva in streaming, e materializzano già nodi e relazioni restituiti. Vale per le transazioni di
-  sola lettura; `DatabaseOptions.MaxDegreeOfParallelism` (default: numero di core, `1` la disattiva);
+  il risultato, che arriva in streaming, e materializzano già nodi e relazioni restituiti. Nelle query di
+  scrittura vale per la lettura che precede le modifiche, quando va completata prima (aggregazioni, `ORDER BY`, o una
+  modifica a ciò che la query sta leggendo); mai nelle transazioni concorrenti. `DatabaseOptions.MaxDegreeOfParallelism` (default: numero di core, `1` la disattiva);
 - cache dei piani lock-free;
 - lookup delle pagine con tabelle sparse lock-free (due accessi ad array);
 - pool delle pagine da 8 KB: la copy-on-write non passa dall'heap nativo a ogni pagina toccata;
@@ -412,8 +413,9 @@ await foreach (var record in cursore) Console.WriteLine(record[0]);
   Gli id dei nodi e delle relazioni delle transazioni annullate o in conflitto non vengono riutilizzati.
 - Le query parallele partono solo da una scansione di nodi (per label o di tutti i nodi), non da un index seek, e solo
   nel piano principale (non dentro `CALL { }` od `OPTIONAL MATCH`). Sotto un `LIMIT` senza `ORDER BY` la scansione resta
-  sequenziale, perché si ferma dopo poche righe. Le transazioni di scrittura restano su un solo thread: ogni riga deve
-  vedere le modifiche delle precedenti, e lo scrittore è uno solo.
+  sequenziale, perché si ferma dopo poche righe. Le modifiche si
+  applicano sempre su un solo thread, e una query che modifica le righe mentre le legge (`MATCH (n:N) SET n.x = 1`)
+  resta tutta sequenziale, come le transazioni concorrenti (`BeginConcurrentTransaction`).
 - Restituire molti nodi interi (`RETURN n`) costa soprattutto allocazioni: ogni nodo materializzato ha il suo
   dizionario delle proprietà.
 - Le date sono limitate agli anni 1–9999 e la precisione temporale è di 100 ns (tick .NET).

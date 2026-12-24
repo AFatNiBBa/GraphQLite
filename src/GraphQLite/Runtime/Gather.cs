@@ -6,8 +6,8 @@ namespace GraphQLite.Runtime;
 /// Runs its input, a chain of row-local operators over a partitioned scan (<see cref="Partitioning.FindLeaf"/>), on
 /// several threads and returns the rows in the order of a sequential run: the node id ranges are computed by workers
 /// into buffers and consumed in range order. Workers stay at most a window of ranges ahead of the consumer, so a
-/// LIMIT or a slow reader does not make them compute (and buffer) the whole result. Small inputs and write
-/// transactions run sequentially.
+/// LIMIT or a slow reader does not make them compute (and buffer) the whole result. Small inputs run
+/// sequentially.
 /// </summary>
 internal sealed class GatherOp(Operator input, Operator leaf, int[] output) : UnaryOperator(input)
 {

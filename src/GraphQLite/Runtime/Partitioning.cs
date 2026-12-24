@@ -24,14 +24,20 @@ internal static class Partitioning
         return null;
     }
 
-    /// <summary>Number of workers worth using (1 = sequential). Only read-only transactions run in parallel.</summary>
+    /// <summary>
+    /// Number of workers worth using (1 = sequential). A write transaction can use them too, because nothing is written
+    /// while they run: its thread waits for them (aggregation, sort, eager), or they belong to a read query that ends
+    /// before the next statement (gather).
+    /// </summary>
     public static int Workers(ExecContext ctx, Operator? leaf)
     {
-        if (leaf is null || ctx.Store.IsWriter) return 1;
+        if (leaf is null || ctx.Store.IsRepeatable) return 1;
         int max = ctx.Options.MaxDegreeOfParallelism;
         if (max <= 1) return 1;
         long rows = ((IPartitionedScan)leaf).EstimateRows(ctx);
-        return (int)Math.Min(max, rows / RowsPerWorker);
+        int workers = (int)Math.Min(max, rows / RowsPerWorker);
+        if (workers > 1 && ctx.Store.IsWriter) _ = ctx.Store.Catalog; // cached by the transaction: decoded before the workers share it
+        return workers;
     }
 
     /// <summary>

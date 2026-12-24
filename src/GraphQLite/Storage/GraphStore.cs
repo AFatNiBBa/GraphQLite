@@ -244,6 +244,11 @@ internal sealed unsafe class StoreTx
     }
 
     public bool IsWriter => W != null;
+    /// <summary>
+    /// Concurrent transaction, or its replay: the statements must give the same rows when they run again on another
+    /// state. A parallel run would not, for rand() and sums of floats, since it splits the nodes in other ranges.
+    /// </summary>
+    public bool IsRepeatable => ReservedNodes != null || ReplayNodes != null;
     public TokenTable Labels => G.Labels;
     public TokenTable RelTypes => G.RelTypes;
     public TokenTable PropKeys => G.PropKeys;

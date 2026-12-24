@@ -193,6 +193,7 @@ public sealed class QueryCursor : IDisposable
     {
         if (_state != State.Open) return;
         _state = State.Failed;
+        StopBackground(); // the rollback frees pages the workers may be reading
         try
         {
             _tx.Store.RollbackStatement();

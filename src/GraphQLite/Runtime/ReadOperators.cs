@@ -1402,15 +1402,40 @@ internal sealed class DistinctOp(Operator input, int[] slots) : UnaryOperator(in
     }
 }
 
-/// <summary>Materializes all input rows before producing any (isolates reads from subsequent writes).</summary>
+/// <summary>
+/// Materializes all input rows before producing any (isolates reads from subsequent writes). Over a partitioned scan
+/// the rows are computed by several workers, and produced in the order of a sequential run.
+/// </summary>
 internal sealed class EagerOp(Operator input) : UnaryOperator(input)
 {
-    public override string Name => "Eager";
-    public override Cursor Open(ExecContext ctx) => new C(Input.Open(ctx), ctx);
+    private readonly Operator? _leaf = Partitioning.FindLeaf(input);
 
-    private sealed class C(Cursor input, ExecContext ctx) : Cursor
+    public override string Name => "Eager";
+    public override Cursor Open(ExecContext ctx) => new C(this, ctx);
+
+    private List<Value[]> CollectParallel(ExecContext ctx, int workers)
     {
-        private readonly List<Value[]> _rows = [];
+        var (size, count) = Partitioning.Ranges(ctx, workers);
+        var parts = new List<Value[]>[count];
+        _ = ctx.Now; // read lazily: fixed before the workers copy them
+        _ = ctx.Seed;
+        Partitioning.For(count, workers, i =>
+        {
+            var w = ctx.ForPartition(_leaf!, i * size, (i + 1) * size);
+            var cursor = Input.Open(w);
+            var rows = new List<Value[]>();
+            while (cursor.Next()) rows.Add(RowOps.Snapshot(w.Row));
+            parts[i] = rows;
+        });
+        var all = new List<Value[]>(parts.Sum(p => p.Count));
+        foreach (var p in parts) all.AddRange(p);
+        return all;
+    }
+
+    private sealed class C(EagerOp op, ExecContext ctx) : Cursor
+    {
+        private List<Value[]>? _rows;
+        private Cursor? _input;
         private bool _complete;
         private int _pos;
 
@@ -1418,11 +1443,17 @@ internal sealed class EagerOp(Operator input) : UnaryOperator(input)
         {
             if (!_complete)
             {
-                while (input.Next()) _rows.Add(RowOps.Snapshot(ctx.Row));
-                if (ctx.Waiting != null) return false;
+                if (_rows is null && Partitioning.Workers(ctx, op._leaf) is > 1 and var workers) _rows = op.CollectParallel(ctx, workers);
+                else
+                {
+                    _rows ??= [];
+                    _input ??= op.Input.Open(ctx);
+                    while (_input.Next()) _rows.Add(RowOps.Snapshot(ctx.Row));
+                    if (ctx.Waiting != null) return false;
+                }
                 _complete = true;
             }
-            if (_pos >= _rows.Count) return false;
+            if (_pos >= _rows!.Count) return false;
             RowOps.Restore(_rows[_pos], ctx.Row);
             _rows[_pos++] = null!;
             return true;
@@ -1453,7 +1484,7 @@ internal sealed class SortComparer(SortKey[] keys) : IComparer<(Value[] Keys, Va
 }
 
 /// <summary>
-/// Full sort, or top-N (heap based) when a limit is known. Over a partitioned scan (read-only transactions), every
+/// Full sort, or top-N (heap based) when a limit is known. Over a partitioned scan, every
 /// node id range is sorted by a worker and the sorted ranges are merged; ties keep the order of a sequential run.
 /// </summary>
 internal sealed class SortOp(Operator input, SortKey[] keys, Eval? limit) : UnaryOperator(input)
