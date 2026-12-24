@@ -363,7 +363,8 @@ db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } I
   l'`UNWIND` può essere eseguito più volte (dopo un `MATCH` o un altro `UNWIND`, dentro `CALL { }`) o in una transazione
   concorrente, che potrebbe doverlo rileggere al commit. Array, liste e altre collezioni sono sempre valori.
 - Alcune query tengono comunque tutte le righe in memoria: `ORDER BY`, `collect()`, e le barriere che separano letture e
-  scritture (`Eager` in `EXPLAIN`). Mettere le scritture dentro `CALL { … } IN TRANSACTIONS` evita le barriere.
+  scritture (`Eager` in `EXPLAIN`), messe solo se la query scrive qualcosa che sta ancora leggendo o usa un indice
+  mentre scrive. Mettere le scritture dentro `CALL { … } IN TRANSACTIONS` evita le barriere.
 - Durante una scrittura gli altri scrittori aspettano anche la sorgente: se è lenta, conviene leggerla prima. La
   sequenza non può usare la transazione che la sta leggendo, né scrivere sullo stesso database.
 - **Sorgenti asincrone:** `ExecuteAsync` e `StreamAsync` (del database o di una transazione) accettano direttamente un

@@ -87,7 +87,14 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 
 ## Trappole (invarianti da rispettare)
 - **I cursori tengono indirizzi, non puntatori, tra una `Next()` e l'altra**: con `CALL { } IN TRANSACTIONS` può avvenire un checkpoint a metà query e i puntatori all'overlay diventerebbero invalidi
-- Il planner inserisce barriere `Eager` per: scrittura dopo lettura, `DELETE` dopo letture, espansione a lunghezza variabile prima di `CREATE`/`MERGE`, index scan attivo prima di una scrittura (una `SET` su una proprietà indicizzata durante un seek saltava righe), `SET` / `REMOVE` di una label che la query sta leggendo (`BeforeLabelWrite`: `MATCH (a:A)-->(b) SET b:A` trovava anche i `b` appena etichettati; non serve se il nodo scritto è l'unico letto). Non rimuoverle senza un test che lo giustifichi
+- Barriere `Eager` (`Cypher/Barriers.cs`): le clausole girano insieme riga per riga, quindi una scrittura su qualcosa che le clausole precedenti devono ancora leggere cambierebbe le righe successive (risultati sbagliati **senza errori**). Non rimuoverle senza un test che lo giustifichi (`BarrierTests`)
+  - `PipelineReads` registra ciò che è stato letto dall'ultima barriera: label, proprietà, tipi di relazione, scan che possono ripartire (`Rescans`). Prima di scrivere, `BeforeCreate` / `BeforeSet` mettono la barriera solo se c'è un conflitto; `DELETE`, `FOREACH` e `CALL { }` che scrivono la mettono dopo qualunque lettura; `MATCH` dopo qualunque scrittura
+  - **un operatore, una funzione o un'espressione nuova che legge dal grafo deve registrarlo** (`ReadsProp`, `ReadsLabels`, `ReadsRels`, `ReadsFunction`)
+  - restano incondizionate quella per un index scan attivo (una `SET` su una proprietà indicizzata durante un seek saltava righe; non serve se si creano solo relazioni) e quella per l'espansione a lunghezza variabile prima di `CREATE` / `MERGE`
+  - non serve se l'entità scritta è l'unica letta e ogni riga ne legge una diversa (`Once`): una clausola che moltiplica le righe deve azzerarlo
+  - i valori che non vengono dal grafo (`_plainSlots`: righe di `UNWIND $p`, CSV) non contano come letture, altrimenti gli import perderebbero lo streaming
+  - un piano annidato riparte a ogni riga: le sue barriere non lo separano dalle clausole dopo (`Nested` restituisce tutte le sue letture)
+  - `MarkWrite` va chiamato **dopo** l'eventuale barriera, che azzera anche il segno delle scritture
 - Le label e i tipi creati prima nella stessa query devono essere visibili alle clausole successive: i token si risolvono per riga finché non sono tutti risolti
 - La cache dei piani non deve mai memorizzare un piano se la transazione ha cambiato lo schema
 - I parametri del costruttore primario non sono accessibili dalle classi annidate: servono campi `private readonly` espliciti

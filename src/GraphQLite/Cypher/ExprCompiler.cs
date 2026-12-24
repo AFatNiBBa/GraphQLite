@@ -41,6 +41,7 @@ internal sealed partial class Planner
             case PropertyExpr pe:
                 {
                     var key = new TokenRef(pe.Key, TokenKind.PropKey);
+                    ReadsProp(pe.Target, pe.Key, s.Vars);
                     if (pe.Target is VarExpr tv && (s.TextSlots is null || !s.TextSlots.ContainsKey(tv.Text)))
                     {
                         int slot = Slot(tv.Name, s);
@@ -53,6 +54,8 @@ internal sealed partial class Planner
                 {
                     var t = Compile(ie.Target, s);
                     var i = Compile(ie.Index, s);
+                    if (ie.Index is not LiteralExpr { Value: var at }) ReadsProp(ie.Target, null, s.Vars);
+                    else if (at.Kind == ValueKind.String) ReadsProp(ie.Target, at.Str, s.Vars);
                     return ctx => ExprOps.Index(ctx, t(ctx), i(ctx));
                 }
             case SliceExpr se:
@@ -92,7 +95,7 @@ internal sealed partial class Planner
                         var matcher = LabelMatcher.Compile(lexpr, d => Dynamic(d, TokenKind.Label, s));
                         return ctx => ExprOps.LabelExpr(ctx, t(ctx), matcher);
                     }
-                    _labelsRead.UnionWith(lc.Labels);
+                    ReadsLabels(lc.Labels);
                     var labels = lc.Labels.Select(l => new TokenRef(l, TokenKind.Label)).ToArray();
                     return ctx => ExprOps.HasLabels(ctx, t(ctx), labels);
                 }
@@ -128,7 +131,7 @@ internal sealed partial class Planner
                 {
                     if (AggSpec.Parse(fe.Name) != null)
                         throw new CypherSemanticException($"Invalid use of aggregating function {fe.Name}(...) in this context");
-                    if (fe.Name == "labels") _anyLabelRead = true;
+                    ReadsFunction(fe, s.Vars);
                     var args = fe.Args.Select(x => Compile(x, s)).ToArray();
                     var f = Functions.Build(fe.Name, args) ?? throw new CypherSemanticException($"Unknown function '{fe.Name}'");
                     return f;
@@ -371,6 +374,9 @@ internal sealed partial class Planner
     private Eval CompileMapProjection(MapProjectionExpr mp, CompileScope s)
     {
         int slot = Slot(mp.Variable, s);
+        foreach (var it in mp.Items)
+            if (it.Kind is MapProjKind.Property or MapProjKind.AllProperties)
+                ReadsProp(new VarExpr(mp.Variable), it.Kind == MapProjKind.Property ? it.Key : null, s.Vars);
         var items = mp.Items.Select(it => (it.Kind, Name: it.Key, Token: new TokenRef(it.Key, TokenKind.PropKey),
             Eval: it.Kind switch
             {

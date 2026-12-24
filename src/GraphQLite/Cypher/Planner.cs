@@ -29,23 +29,7 @@ internal sealed partial class Planner
     /// <summary>Uses of each parameter by an <see cref="UnwindParamOp"/>, and parameters used by any other expression.</summary>
     private readonly Dictionary<int, int> _streamUses = [];
     private readonly HashSet<int> _valueParams = [];
-    private bool _readsSinceBarrier;
-    private bool _varExpandSinceBarrier;
-    private bool _writesSinceBarrier;
-    /// <summary>An index range scan is active in the pipeline: writes could move B+tree entries under it.</summary>
-    private bool _indexSinceBarrier;
     private bool _isWrite;
-    /// <summary>
-    /// Labels tested so far, and whether some of them are not known (dynamic, negated, ...): writing one of them while
-    /// the nodes are still being read could change which ones are found.
-    /// </summary>
-    private readonly HashSet<string> _labelsRead = new(StringComparer.Ordinal);
-    private bool _anyLabelRead;
-    /// <summary>
-    /// Slot of the only node read since the last barrier, by a scan that runs once, or -1: changing the labels of a
-    /// node already read cannot affect the following ones.
-    /// </summary>
-    private int _onlyNodeRead = -1;
 
     private Planner(StoreTx store) => _store = store;
 
@@ -130,10 +114,7 @@ internal sealed partial class Planner
     {
         Operator op = new StartOp(once: initialScope is null);
         var scope = initialScope is null ? new Dictionary<string, int>(StringComparer.Ordinal) : new Dictionary<string, int>(initialScope, StringComparer.Ordinal);
-        _readsSinceBarrier = false;
-        _varExpandSinceBarrier = false;
-        _writesSinceBarrier = false;
-        _indexSinceBarrier = false;
+        ForgetReads();
         for (int i = 0; i < clauses.Count; i++)
         {
             var clause = clauses[i];
@@ -195,13 +176,15 @@ internal sealed partial class Planner
         {
             case MatchClause m:
                 // reads after writes must observe the complete effect of the previous clauses (Neo4j "Eager")
-                if (_writesSinceBarrier) op = Barrier(op);
+                if (_reads.Writes) op = Barrier(op);
                 return PlanMatch(op, scope, m);
             case LoadCsvClause lc:
                 {
                     var url = Compile(lc.Url, scope);
                     int slot = NewSlot();
                     scope[lc.Variable] = slot;
+                    _plainSlots.Add(slot);
+                    _reads.Once = -1;
                     char sep = lc.FieldTerminator is { Length: > 0 } ft ? (ft == "\\t" ? '\t' : ft[0]) : ',';
                     return new LoadCsvOp(op, url, slot, lc.Headers, sep);
                 }
@@ -213,13 +196,16 @@ internal sealed partial class Planner
                     _streamUses[index] = _streamUses.GetValueOrDefault(index) + 1;
                     int slot = NewSlot();
                     scope[u.Variable] = slot;
+                    _plainSlots.Add(slot);
                     return new UnwindParamOp(op, index, p.Name, slot);
                 }
             case UnwindClause u:
                 {
                     var list = Compile(u.List, scope);
                     int slot = NewSlot();
+                    if (IsPlain(u.List, scope)) _plainSlots.Add(slot);
                     scope[u.Variable] = slot;
+                    _reads.Once = -1;
                     return new UnwindOp(op, list, slot);
                 }
             case WithClause w:
@@ -232,44 +218,41 @@ internal sealed partial class Planner
                 }
             case CreateClause c:
                 {
-                    // creating only relationships between bound nodes never touches node indexes
-                    bool onlyRels = c.Pattern.All(p => p.Nodes.All(n => n.Variable != null && scope.ContainsKey(n.Variable)));
-                    if (!onlyRels) op = BeforeWrite(op);
+                    op = BeforeCreate(op, c.Pattern, scope);
                     MarkWrite();
-                    if (_varExpandSinceBarrier) op = Barrier(op);
                     var spec = BuildCreateSpec(c.Pattern, new HashSet<string>(scope.Keys), scope, false);
                     return new CreateOp(op, spec);
                 }
             case MergeClause mc:
                 return PlanMerge(op, scope, mc);
             case SetClause sc:
-                op = BeforeLabelWrite(BeforeWrite(op), sc.Items, scope);
+                op = BeforeSet(op, sc.Items, scope);
                 MarkWrite();
                 return new SetOp(op, CompileSetItems(sc.Items, scope), false);
             case RemoveClause rc:
-                op = BeforeLabelWrite(BeforeWrite(op), rc.Items, scope);
+                op = BeforeSet(op, rc.Items, scope);
                 MarkWrite();
                 return new SetOp(op, CompileSetItems(rc.Items, scope), true);
             case DeleteClause dc:
                 {
-                    op = BeforeWrite(op);
+                    if (_reads.Any) op = Barrier(op);
                     MarkWrite();
-                    if (_readsSinceBarrier) op = Barrier(op);
                     return new DeleteOp(op, dc.Exprs.Select(e => Compile(e, scope)).ToArray(), dc.Detach);
                 }
             case ForeachClause fc:
                 {
-                    MarkWrite();
+                    if (_reads.Any) op = Barrier(op);
                     var list = Compile(fc.List, scope);
                     var inner = new Dictionary<string, int>(scope, StringComparer.Ordinal);
                     int slot = NewSlot();
+                    if (IsPlain(fc.List, scope)) _plainSlots.Add(slot);
                     inner[fc.Variable] = slot;
-                    bool r = _readsSinceBarrier, v = _varExpandSinceBarrier;
                     Operator body = new StartOp();
-                    foreach (var c in fc.Body) body = PlanClause(body, inner, c);
-                    _readsSinceBarrier = r;
-                    _varExpandSinceBarrier = v;
-                    if (_readsSinceBarrier) op = Barrier(op);
+                    _reads.Add(Nested(() =>
+                    {
+                        foreach (var c in fc.Body) body = PlanClause(body, inner, c);
+                    }));
+                    MarkWrite();
                     return new ForeachOp(op, slot, list, body);
                 }
             case CallClause cc:
@@ -288,6 +271,7 @@ internal sealed partial class Planner
                         scope[alias] = slot;
                     }
                     op = new ProcedureCallOp(op, proc, args, outSlots);
+                    _reads.AddEverything();
                     if (cc.Where != null) op = Filter(op, Compile(cc.Where, scope), cc.Where.Text);
                     return op;
                 }
@@ -315,38 +299,6 @@ internal sealed partial class Planner
         _ => false,
     };
 
-    private void MarkWrite()
-    {
-        _isWrite = true;
-        _writesSinceBarrier = true;
-    }
-
-    /// <summary>Called before planning an updating clause.</summary>
-    private Operator BeforeWrite(Operator op) => _indexSinceBarrier ? Barrier(op) : op;
-
-    private void ReadsLabels(LabelExpression e)
-    {
-        foreach (var leaf in e.Leaves)
-        {
-            if (leaf is LabelName n) _labelsRead.Add(n.Name);
-            else _anyLabelRead = true;
-        }
-    }
-
-    /// <summary>Called before planning a SET or REMOVE: a label the query is reading can change only when all the rows have been read.</summary>
-    private Operator BeforeLabelWrite(Operator op, IEnumerable<SetItem> items, Dictionary<string, int> scope)
-    {
-        if (!_readsSinceBarrier) return op;
-        foreach (var it in items)
-        {
-            if (it.Kind != SetKind.Labels) continue;
-            bool conflict = _anyLabelRead || it.Labels!.Any(_labelsRead.Contains) || it.DynamicLabels is { Count: > 0 } && _labelsRead.Count > 0;
-            if (!conflict || it.Target is VarExpr v && scope.TryGetValue(v.Name, out int slot) && slot == _onlyNodeRead) continue;
-            return Barrier(op);
-        }
-        return op;
-    }
-
     private Operator PlanSubquery(Operator op, Dictionary<string, int> scope, SubqueryClause sq)
     {
         Dictionary<string, int> inner;
@@ -360,15 +312,14 @@ internal sealed partial class Planner
                 inner[v] = s;
             }
         }
-        bool r = _readsSinceBarrier, ve = _varExpandSinceBarrier, w = _writesSinceBarrier;
         bool wasWrite = _isWrite;
         _isWrite = false;
-        var (innerOp, cols, slots) = PlanBody(sq.Query, inner);
+        Operator innerOp = null!;
+        string[] cols = [];
+        int[] slots = [];
+        var innerReads = Nested(() => (innerOp, cols, slots) = PlanBody(sq.Query, inner));
         bool innerWrites = _isWrite;
         _isWrite |= wasWrite;
-        _readsSinceBarrier = r;
-        _varExpandSinceBarrier = ve;
-        _writesSinceBarrier = w || innerWrites;
         if (sq.InTransactions && !innerWrites) { /* allowed, just batching */ }
         for (int i = 0; i < cols.Length; i++)
         {
@@ -376,19 +327,14 @@ internal sealed partial class Planner
                 throw new CypherSemanticException($"Variable `{cols[i]}` already declared in outer scope");
             scope[cols[i]] = slots[i];
         }
-        if (innerWrites && _readsSinceBarrier) op = Barrier(op);
+        if (innerWrites)
+        {
+            if (_reads.Any) op = Barrier(op);
+            _reads.Writes = true;
+        }
+        _reads.Add(innerReads);
         var batch = sq.InTransactions ? (sq.BatchSize is null ? (Eval)(_ => Value.FromInt(1000)) : Compile(sq.BatchSize, new Dictionary<string, int>())) : null;
         return new ApplyOp(op, innerOp, cols.Length == 0, batch);
-    }
-
-    private Operator Barrier(Operator op)
-    {
-        _readsSinceBarrier = false;
-        _varExpandSinceBarrier = false;
-        _indexSinceBarrier = false;
-        _writesSinceBarrier = false;
-        _indexSinceBarrier = false;
-        return new EagerOp(op);
     }
 
     private static Operator Filter(Operator op, Eval pred, string text) => new FilterOp(op, pred, text);
@@ -435,6 +381,9 @@ internal sealed partial class Planner
                     slot = fixedSlots?[i] ?? NewSlot();
                     pSlots.Add(slot);
                     pEvals.Add(Compile(it.Expr, oldScope));
+                    // the branches of a UNION share the slots: all of them must be plain
+                    if (!IsPlain(it.Expr, scope)) _plainSlots.Remove(slot);
+                    else if (fixedSlots is null) _plainSlots.Add(slot);
                 }
                 newScope[it.Name] = slot;
                 textSlots.TryAdd(it.Expr.Text, slot);
@@ -488,7 +437,12 @@ internal sealed partial class Planner
                 }
                 int slot;
                 if (fixedSlots is null && it.Expr is VarExpr v && (it.Alias is null || it.Alias == v.Name)) slot = Slot(v.Name, oldScope);
-                else slot = fixedSlots?[i] ?? NewSlot();
+                else
+                {
+                    slot = fixedSlots?[i] ?? NewSlot();
+                    if (!IsPlain(it.Expr, scope)) _plainSlots.Remove(slot);
+                    else if (fixedSlots is null) _plainSlots.Add(slot);
+                }
                 keySlots.Add(slot);
                 keyEvals.Add(Compile(it.Expr, oldScope));
                 newScope[it.Name] = slot;
@@ -510,10 +464,7 @@ internal sealed partial class Planner
             // (from the first row of the group): only then the groups keep a snapshot of that row
             bool snapshot = postItems.Any(p => FreeVarsOutsideAggregates(p.Expr).Any(v => scope.ContainsKey(v) && !newScope.ContainsKey(v)));
             op = new AggregateOp(op, keySlots.ToArray(), keyEvals.ToArray(), aggs.ToArray(), snapshot, keyDeps);
-            _readsSinceBarrier = false;
-            _varExpandSinceBarrier = false;
-            _writesSinceBarrier = false;
-            _indexSinceBarrier = false;
+            ForgetReads();
 
             // grouping variables remain visible (first-row snapshot) for post-aggregation expressions
             var postVars = new Dictionary<string, int>(scope, StringComparer.Ordinal);
@@ -529,6 +480,7 @@ internal sealed partial class Planner
                 else
                 {
                     slot = fixedSlots?[index] ?? NewSlot();
+                    _plainSlots.Remove(slot);
                     pSlots.Add(slot);
                     pEvals.Add(Compile(expr, postScope));
                 }
@@ -556,10 +508,7 @@ internal sealed partial class Planner
                 top = sk is null ? l : ctx => ExprOps.Add(l(ctx), sk(ctx));
             }
             op = new SortOp(op, keys, top);
-            _readsSinceBarrier = false;
-            _varExpandSinceBarrier = false;
-            _writesSinceBarrier = false;
-            _indexSinceBarrier = false;
+            ForgetReads();
         }
         if (skip != null) op = new SkipOp(op, skip);
         if (limit != null) op = new LimitOp(op, limit);
@@ -644,7 +593,7 @@ internal sealed partial class Planner
             foreach (var n in part.Nodes)
             {
                 var v = n.Variable!;
-                _labelsRead.UnionWith(n.Labels);
+                ReadsLabels(n.Labels);
                 if (!labels.TryGetValue(v, out var l)) labels[v] = l = new List<string>();
                 foreach (var x in n.Labels) if (!l.Contains(x)) l.Add(x);
                 var target = new VarExpr(v) { Text = v };
@@ -929,8 +878,11 @@ internal sealed partial class Planner
         int slot = NewSlot();
         var labelNames = st.Labels.TryGetValue(v, out var l) ? l : [];
         var labels = labelNames.Select(x => new TokenRef(x, TokenKind.Label)).ToArray();
-        _onlyNodeRead = !_readsSinceBarrier && AtMostOneRow(op) ? slot : -1;
-        _readsSinceBarrier = true;
+        bool once = AtMostOneRow(op);
+        _reads.Once = once ? slot : -1; // whatever was read before produced its only row
+        _reads.Any = true;
+        // a node searched by id is not one the query is about to create
+        if (!once && leaf.Kind != LeafKind.Id) _reads.Rescans.Add((labelNames.ToArray(), st.AnyLabels.TryGetValue(v, out var or) ? or.ToArray() : []));
         switch (leaf.Kind)
         {
             case LeafKind.AllNodes:
@@ -943,7 +895,7 @@ internal sealed partial class Planner
                 op = new LabelScanOp(op, slot, v, [], st.AnyLabels[v].Select(x => new TokenRef(x, TokenKind.Label)).ToArray());
                 break;
             case LeafKind.Index:
-                _indexSinceBarrier = true;
+                _reads.Index = true;
                 op = new NodeIndexSeekOp(op, slot, v, labels, new TokenRef(leaf.Label!, TokenKind.Label), CompileSeek(leaf, st));
                 break;
             case LeafKind.Dynamic:
@@ -959,8 +911,8 @@ internal sealed partial class Planner
                         deterministic &= !IsRandom(label.Names);
                         dynamic.Add(Dynamic(label, TokenKind.Label, new CompileScope(st.Scope)));
                     }
-                    _anyLabelRead = true;
-                    if (leaf.Seeks.Count > 0) _indexSinceBarrier = true;
+                    _reads.AllLabels = true;
+                    if (leaf.Seeks.Count > 0) _reads.Index = true;
                     op = new DynamicLabelScanOp(op, slot, v, labels, any, dynamic.ToArray(), leaf.Seeks.Select(s => CompileSeek(s, st)).ToArray(), deterministic);
                     break;
                 }
@@ -1030,19 +982,24 @@ internal sealed partial class Planner
         {
             (TokenRef, Eval)[] filter = [];
             if (rel.Props is MapExpr pm)
+            {
+                foreach (var k in pm.Keys) ReadsProp(new VarExpr(rel.Variable!), k, scope);
                 filter = pm.Keys.Select((k, i) => (new TokenRef(k, TokenKind.PropKey), Compile(pm.Values[i], scope))).ToArray();
+            }
             else if (rel.Props != null) throw new CypherSemanticException("Parameter maps cannot be used in MATCH patterns");
             int min = rel.Min ?? 1, max = rel.Max ?? -1;
             if (max >= 0 && min > max) throw new CypherSemanticException("Invalid variable length range: min > max");
             op = new VarExpandOp(op, fromSlot, relSlot, toSlot, dir, types, toLabels, toBound, uniq, min, max, filter, !forward, desc);
-            _varExpandSinceBarrier = true;
+            _reads.VarExpand = true;
         }
         else
         {
             op = new ExpandOp(op, fromSlot, relSlot, toSlot, dir, types, toLabels, toBound, uniq, desc);
         }
-        _readsSinceBarrier = true;
-        _onlyNodeRead = -1;
+        // from nodes read once, following a direction, each relationship is read once too
+        bool once = _reads.Once == fromSlot && !rel.VarLength && dir != Direction.Both && !relBound && !toBound;
+        ReadsRels(rel);
+        _reads.Once = once ? relSlot : -1;
         if (!relBound) st.ClauseRels.Add(relSlot);
         if (!toBound) scope[to.Variable!] = toSlot;
         if (relBound)
@@ -1074,9 +1031,9 @@ internal sealed partial class Planner
         if (min > 1) throw new CypherSemanticException("shortestPath only supports a minimal length of 0 or 1");
         op = new ShortestPathOp(op, scope[a.Variable!], scope[b.Variable!], relSlot, pathSlot, rel.Dir, types, min, max,
             part.Shortest == ShortestKind.AllShortest);
-        _readsSinceBarrier = true;
-        _onlyNodeRead = -1;
-        _varExpandSinceBarrier = true;
+        ReadsRels(rel);
+        _reads.Once = -1;
+        _reads.VarExpand = true;
         scope[rel.Variable!] = relSlot;
         if (part.PathVariable != null) scope[part.PathVariable] = pathSlot;
         return ApplyFilters(op, st);
@@ -1174,18 +1131,15 @@ internal sealed partial class Planner
 
     private Operator PlanMerge(Operator op, Dictionary<string, int> scope, MergeClause mc)
     {
-        op = BeforeLabelWrite(BeforeWrite(op), mc.OnCreate.Concat(mc.OnMatch), scope);
-        MarkWrite();
-        if (_varExpandSinceBarrier) op = Barrier(op);
         var part = mc.Part;
+        op = BeforeCreate(BeforeSet(op, mc.OnCreate.Concat(mc.OnMatch), scope), [part], scope);
+        MarkWrite();
         foreach (var n in part.Nodes)
             if (n.Props != null && n.Props is not MapExpr) throw new CypherSemanticException("Parameter maps cannot be used in MERGE patterns; use {key: $value}");
         var boundBefore = new HashSet<string>(scope.Keys, StringComparer.Ordinal);
         var inner = new Dictionary<string, int>(scope, StringComparer.Ordinal);
-        bool r = _readsSinceBarrier, v = _varExpandSinceBarrier;
         var match = PlanPatternMatch(new StartOp(), inner, [part], null, nested: true);
-        _readsSinceBarrier = r;
-        _varExpandSinceBarrier = v;
+        _reads.Once = -1;
         var spec = BuildCreateSpec([part], boundBefore, inner, merge: true);
         foreach (var kv in inner) scope[kv.Key] = kv.Value;
         var onCreate = CompileSetItems(mc.OnCreate, scope);

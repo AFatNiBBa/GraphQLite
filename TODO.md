@@ -24,13 +24,6 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - prima di iniziare servono test che simulino il blackout in ogni punto della sequenza.
 - **Scritture.** Restano su un solo thread (scrittore esclusivo). Un'eventuale parallelizzazione riguarderebbe solo la parte di lettura che precede una barriera `Eager`, calcolata in parallelo e poi applicata in sequenza.
 
-## Correttezza
-
-- **Scritture che cambiano le righe ancora da leggere.** Per le label è risolto (`Planner.BeforeLabelWrite`); restano due casi senza barriera `Eager`:
-  - proprietà senza indice: `MATCH (a:X {p: 1})-[:R]->(b) SET b.p = 1` può trovare anche i `b` appena modificati, se vengono letti dopo;
-  - `CREATE` sotto più scan: con due nodi `:A`, `MATCH (a:A), (b:A) CREATE (:A)` crea 6 nodi invece di 4, perché lo scan interno riparte e vede quelli nuovi.
-  - Una barriera sempre presente tiene in memoria tutte le righe: metterla solo quando serve, come per le label (l'unico nodo letto da uno scan che gira una volta sola è sicuro).
-
 ## Non da fare (già valutate)
 
 - Async oltre alle attese delle scritture e delle sorgenti asincrone (già fatte: `ExecuteAsync`, `StreamAsync`, `BeginTransactionAsync`, `CommitAsync`): letture, `Cursor.Next`, operatori restano sincroni. Il lavoro è CPU-bound su file mappati, i page fault non sono "awaitabili" e una macchina a stati per riga rallenterebbe il percorso caldo (anche Microsoft.Data.Sqlite ha `*Async` solo di facciata).
