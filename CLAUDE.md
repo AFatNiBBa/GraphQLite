@@ -144,6 +144,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 
 ## Come lavorare
 - Git lo gestisce l'utente: niente commit, cambi di branch o merge se non richiesti
+- Il **formato su disco** si può cambiare liberamente: per ora esistono solo database di prova, da ricreare o convertire a discrezione, senza mettere la conversione nel codice. Quando ci saranno database veri, ogni cambio di formato dovrà includere la procedura di conversione
 - I fine riga (CRLF su disco) li gestisce git: non serve preoccuparsene né verificarli
 - I **database di test** (server di prova, shell, benchmark su disco) vanno in `.data` nella radice del repository (richiesta dell'utente), mai fuori dal progetto o nello scratchpad. `.data` è già il database di prova dell'utente, con i suoi dati e la chiave TLS: non svuotarlo né sovrascriverlo, e per un database usa e getta usare una sottodirectory (`.data/<nome>`). È ignorata da git e deve restarlo. I test xUnit continuano a usare memoria e directory temporanee
 - Un server avviato da `src/GraphQLite.Server/bin` blocca le DLL e fa fallire la build: per tenerlo acceso mentre si lavora, avviarlo da una copia della cartella di output nello scratchpad
