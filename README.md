@@ -72,6 +72,7 @@ Un database è una **directory**:
 - **Proprietà**: blob compatti `[offset][valori]`. L'elenco delle chiavi è salvato una volta sola per tutti i nodi e le
   relazioni che hanno le stesse, nello stesso ordine; chi ha un elenco raro porta con sé il proprio. La lettura di una
   singola proprietà ne trova la posizione con un accesso diretto e decodifica solo quel valore dalla pagina mappata.
+  Anche `n.a.b` e `n.lista[0]` leggono solo il valore richiesto, senza ricostruire la mappa o la lista che lo contiene.
   Oltre 4 KB le proprietà vanno in catene di pagine di overflow (documenti JSON grandi a piacere).
 - **Adiacenza**: liste a blocchi per nodo (out/in). Ogni voce contiene relazione, vicino e tipo, quindi
   un'espansione legge pagine contigue senza toccare i record delle relazioni.

@@ -293,6 +293,94 @@ internal ref struct SpanReader
             default: throw new InvalidDataException($"Unknown value tag {kind}");
         }
     }
+
+    /// <summary>Moves past a value without decoding it: must know every format of <see cref="ReadValue"/>.</summary>
+    public void SkipValue()
+    {
+        var kind = (ValueKind)ReadByte();
+        switch (kind)
+        {
+            case ValueKind.Null: break;
+            case ValueKind.Boolean: Pos++; break;
+            case ValueKind.Integer:
+            case ValueKind.Date:
+            case ValueKind.LocalTime:
+                SkipVarInt();
+                break;
+            case ValueKind.Float:
+            case ValueKind.LocalDateTime:
+                Pos += 8;
+                break;
+            case ValueKind.String: SkipString(); break;
+            case ValueKind.List:
+                for (int n = ReadVarInt32(); n > 0; n--) SkipValue();
+                break;
+            case ValueKind.Map:
+                for (int n = ReadVarInt32(); n > 0; n--)
+                {
+                    SkipString();
+                    SkipValue();
+                }
+                break;
+            case ValueKind.Time:
+                SkipVarInt();
+                SkipVarInt();
+                break;
+            case ValueKind.DateTime:
+                Pos += 8;
+                if (ReadByte() == 1) SkipString();
+                else SkipVarInt();
+                break;
+            case ValueKind.Duration:
+                for (int i = 0; i < 4; i++) SkipVarInt();
+                break;
+            case ValueKind.Point:
+                SkipVarInt();
+                Pos += 16;
+                if (ReadByte() == 1) Pos += 8;
+                break;
+            default: throw new InvalidDataException($"Unknown value tag {kind}");
+        }
+    }
+
+    private void SkipVarInt()
+    {
+        while ((_s[Pos++] & 0x80) != 0) { }
+    }
+
+    private void SkipString()
+    {
+        int len = ReadVarInt32();
+        Pos += len;
+    }
+
+    /// <summary>In a map, moves to the value of a key. False when it is not there.</summary>
+    public bool TryEnterKey(ReadOnlySpan<byte> key)
+    {
+        Pos++; // kind
+        for (int n = ReadVarInt32(); n > 0; n--)
+        {
+            int len = ReadVarInt32();
+            bool found = len == key.Length && _s.Slice(Pos, len).SequenceEqual(key);
+            Pos += len;
+            if (found) return true;
+            SkipValue();
+        }
+        return false;
+    }
+
+    /// <summary>In a list, moves to an item; a negative position counts from the end. False when it is not there.</summary>
+    public bool TryEnterItem(long position)
+    {
+        Pos++; // kind
+        int n = ReadVarInt32();
+        if (position < 0) position += n;
+        if (position < 0 || position >= n) return false;
+        for (; position > 0; position--) SkipValue();
+        return true;
+    }
+
+    public readonly ValueKind PeekKind() => (ValueKind)_s[Pos];
 }
 
 internal static class CrcStream

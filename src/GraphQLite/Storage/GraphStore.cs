@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text;
+using GraphQLite.Runtime;
 
 namespace GraphQLite.Storage;
 
@@ -975,17 +976,51 @@ internal sealed unsafe class StoreTx
 
     private Value GetProp(ReadOnlySpan<byte> blob, int key)
     {
+        int off = OffsetOf(blob, key);
+        return off < 0 ? Value.Null : new SpanReader(blob, off).ReadValue();
+    }
+
+    /// <summary>Where the value of a property starts, or -1.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int OffsetOf(ReadOnlySpan<byte> blob, int key)
+    {
         int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
         if (c < 0)
         {
             int at = G.Shapes[~c].Find(key);
-            return at < 0 ? Value.Null : new SpanReader(blob, BinaryPrimitives.ReadUInt16LittleEndian(blob[(8 + 2 * at)..])).ReadValue();
+            return at < 0 ? -1 : BinaryPrimitives.ReadUInt16LittleEndian(blob[(8 + 2 * at)..]);
         }
         var keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
         int i = keys.IndexOf(key);
-        if (i < 0) return Value.Null;
-        int off = BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
-        return new SpanReader(blob, off).ReadValue();
+        return i < 0 ? -1 : BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
+    }
+
+    /// <summary>
+    /// Follows from the property of an entity, in its stored bytes, as many steps as possible, and decodes only the value
+    /// it gets to. It stops before a step that is not a key of a map or an item of a list.
+    /// </summary>
+    /// <param name="at">Step of the property; on return, the last step done.</param>
+    public Value NestedProp(in Value entity, int key, PathStep[] steps, ref int at)
+    {
+        long addr = key < 0 ? 0 : entity.Kind == ValueKind.Node ? NodePropsAddr(entity.EntityId) : RelPropsAddr(entity.EntityId);
+        if (addr == 0) return Value.Null;
+        var blob = BlobSpan(addr);
+        int off = OffsetOf(blob, key);
+        if (off < 0) return Value.Null;
+        var r = new SpanReader(blob, off);
+        for (; at + 1 < steps.Length; at++)
+        {
+            var step = steps[at + 1];
+            var kind = r.PeekKind();
+            bool found;
+            if (kind == ValueKind.Map && step.Key != null) found = r.TryEnterKey(step.Utf8);
+            else if (kind == ValueKind.List && step.Key is null) found = r.TryEnterItem(step.Position);
+            else break;
+            if (found) continue;
+            at++;
+            return Value.Null;
+        }
+        return r.ReadValue();
     }
 
     public PropertyMap? DecodeProps(long addr)

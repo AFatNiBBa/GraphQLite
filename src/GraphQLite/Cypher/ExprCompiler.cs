@@ -15,10 +15,54 @@ internal sealed partial class Planner
 {
     public Eval Compile(Expr e, Dictionary<string, int> vars) => Compile(e, new CompileScope(vars));
 
+    /// <summary>
+    /// <c>x.a.b</c>, <c>x.a['b'][0]</c>…: at least two constant steps, so that those inside a property can be done without
+    /// building the whole property. Null when the expression is something else.
+    /// </summary>
+    private Eval? CompilePath(Expr e, CompileScope s)
+    {
+        var steps = new List<PathStep>();
+        var parents = new List<Expr>();
+        var root = e;
+        // stops at a value that is already computed (a grouping key)
+        while (root == e || s.TextSlots is null || !s.TextSlots.ContainsKey(root.Text))
+        {
+            if (root is PropertyExpr p)
+            {
+                steps.Add(new PathStep(p.Key, 0, false));
+                root = p.Target;
+            }
+            else if (root is IndexExpr ix && ConstantStep(ix.Index) is { } step)
+            {
+                steps.Add(step);
+                root = ix.Target;
+            }
+            else break;
+            parents.Add(root);
+        }
+        if (steps.Count < 2) return null;
+        for (int i = 0; i < steps.Count; i++)
+            if (steps[i].Key is { } key) ReadsProp(parents[i], key, s.Vars);
+        steps.Reverse();
+        var path = new NestedPath([.. steps]);
+        var start = Compile(root, s);
+        return ctx => path.Eval(ctx, start(ctx));
+    }
+
+    private static PathStep? ConstantStep(Expr index) => index switch
+    {
+        LiteralExpr { Value: { Kind: ValueKind.String } v } => new PathStep(v.Str, 0, true),
+        LiteralExpr { Value: { Kind: ValueKind.Integer } v } => new PathStep(null, v.Num, true),
+        UnaryExpr { Op: UnOp.Neg, Operand: LiteralExpr { Value: { Kind: ValueKind.Integer } v } } => new PathStep(null, -v.Num, true),
+        _ => null,
+    };
+
     public Eval Compile(Expr e, CompileScope s)
     {
         if (s.TextSlots != null && e is not LiteralExpr && s.TextSlots.TryGetValue(e.Text, out var ts))
             return ctx => ctx.Row[ts];
+
+        if (e is PropertyExpr or IndexExpr && CompilePath(e, s) is { } path) return path;
 
         switch (e)
         {
