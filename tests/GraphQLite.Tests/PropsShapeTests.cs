@@ -111,6 +111,65 @@ public class PropsShapeTests : IDisposable
     }
 
     [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void One_Property_At_A_Time_Gives_The_Same_As_All_Together(int seed)
+    {
+        var rnd = new Random(seed);
+        var all = Enumerable.Range(0, 30).Select(i => "a" + i).ToArray();
+        object Any() => rnd.Next(6) switch
+        {
+            0 => (long)rnd.Next(100),
+            1 => rnd.NextInt64(),
+            2 => rnd.NextDouble(),
+            3 => new string('x', rnd.Next(rnd.Next(30) == 0 ? 5000 : 40)),
+            4 => new DateOnly(2000, 1, 1).AddDays(rnd.Next(9000)),
+            _ => new List<object?> { 1L, "é", new Dictionary<string, object?> { ["k"] = rnd.Next(1000) } },
+        };
+        var expected = new Dictionary<long, Dictionary<string, object?>>();
+        for (int i = 0; i < 60; i++) expected[i] = Row(i, i % 4 == 3 ? all[..2] : all, _ => Any());
+        using (var db = GraphDatabase.Open(_dir))
+        {
+            db.Execute("CREATE CONSTRAINT FOR (n:L) REQUIRE n.id IS UNIQUE");
+            db.Execute("CREATE INDEX FOR (n:L) ON (n.a3)");
+            db.Execute("UNWIND $rows AS r CREATE (n:L) SET n = r CREATE (n)-[e:E]->(n) SET e = r", new Dictionary<string, object?> { ["rows"] = expected.Values.ToList() });
+            for (int i = 0; i < 1500; i++)
+            {
+                long id = rnd.Next(60);
+                var row = expected[id];
+                var keys = rnd.GetItems(all, rnd.Next(1, 4)).Distinct().ToArray();
+                var p = new Dictionary<string, object?> { ["id"] = id };
+                var map = new Dictionary<string, object?>();
+                foreach (var k in keys) p[k] = map[k] = rnd.Next(4) == 0 ? null : Any();
+                p["m"] = map;
+                string Set(string v) => string.Join(", ", keys.Select(k => $"{v}.{k} = ${k}"));
+                string set = rnd.Next(4) switch
+                {
+                    0 => "SET n += $m, e += $m",
+                    1 when map.Values.All(x => x is null) => $"REMOVE {string.Join(", ", keys.Select(k => $"n.{k}, e.{k}"))}",
+                    _ => $"SET {Set("n")}, {Set("e")}",
+                };
+                using var tx = db.BeginTransaction();
+                tx.Execute($"MATCH (n:L {{id: $id}})-[e:E]->() {set}", p);
+                if (rnd.Next(5) == 0) continue; // rolled back
+                tx.Commit();
+                foreach (var (k, v) in map) if (v is null) row.Remove(k); else row[k] = v;
+            }
+            Check(db);
+        }
+        using (var db = GraphDatabase.Open(_dir)) Check(db);
+
+        void Check(GraphDatabase db)
+        {
+            Same(db, expected);
+            Assert.Equal(60L, db.Execute("MATCH (n:L)-[e:E]->() WHERE properties(n) = properties(e) RETURN count(*) AS c").Scalar<long>());
+            foreach (var g in expected.Values.Where(r => r.GetValueOrDefault("a3") is long or string).GroupBy(r => r["a3"]))
+                Assert.Equal(g.Count(), db.Execute("MATCH (n:L {a3: $v}) RETURN count(n) AS c", new Dictionary<string, object?> { ["v"] = g.Key }).Scalar<long>());
+        }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void List_Added_By_A_Rolled_Back_Transaction_Is_Saved_When_Used_Later(bool concurrent)

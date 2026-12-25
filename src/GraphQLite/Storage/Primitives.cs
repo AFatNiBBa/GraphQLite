@@ -140,8 +140,9 @@ internal sealed class PropertyMap
         if (i < 0) return Value.Null;
         var old = _vals[i];
         _count--;
-        _keys[i] = _keys[_count];
-        _vals[i] = _vals[_count];
+        // the others keep their order: a list of keys in another order would be another shape
+        Array.Copy(_keys, i + 1, _keys, i, _count - i);
+        Array.Copy(_vals, i + 1, _vals, i, _count - i);
         _vals[_count] = default;
         return old;
     }

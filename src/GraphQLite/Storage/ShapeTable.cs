@@ -66,6 +66,9 @@ internal sealed class ShapeTable(TokenTable names)
         }
     }
 
+    /// <summary>The saved shape for these keys, if there is one: unlike <see cref="ForWrite"/> it does not count them as met.</summary>
+    public PropsShape? Known(ReadOnlySpan<int> keys) => Find(keys, Hash(keys));
+
     /// <summary>The shape of an entity that carries its own list of keys.</summary>
     public PropsShape ForRead(ReadOnlySpan<int> keys)
     {

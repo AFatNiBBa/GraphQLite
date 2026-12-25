@@ -926,7 +926,7 @@ internal sealed unsafe class StoreTx
 
     /// <summary>
     /// [int length][int ~shape][ushort offsets[count]][values...]: the encoded properties without their keys. The length
-    /// may be larger than the content (see <see cref="ReplaceProps"/>).
+    /// may be larger than the content (see <see cref="TryStayInSlot"/>).
     /// </summary>
     private static void WriteShaped(Span<byte> to, ReadOnlySpan<byte> data, PropsShape shape, int length)
     {
@@ -1087,30 +1087,160 @@ internal sealed unsafe class StoreTx
             return 0;
         }
         var shape = ShapeFor(data, out int len);
-        if (oldAddr != 0 && (oldAddr & Blobs.ChainFlag) == 0 && len <= Blobs.MaxSlot)
+        if (TryStayInSlot(oldAddr, len, out int size))
         {
-            int old = Blobs.ClassOf(*(int*)R(oldAddr)), now = Blobs.ClassOf(len), size = len;
-            if (now == old - 1)
+            var to = new Span<byte>(Wr(oldAddr), len);
+            if (shape != null) WriteShaped(to, data, shape, size);
+            else
             {
-                // Slightly smaller: stay in the slot, instead of moving at every small change. The length must keep
-                // telling the size of the slot; the bytes after the last value are never read
-                size = Blobs.ClassSize(now) + 1;
-                now = old;
+                data.CopyTo(to);
+                BinaryPrimitives.WriteInt32LittleEndian(to, size);
             }
-            if (now == old)
-            {
-                var to = new Span<byte>(Wr(oldAddr), len);
-                if (shape != null) WriteShaped(to, data, shape, size);
-                else
-                {
-                    data.CopyTo(to);
-                    BinaryPrimitives.WriteInt32LittleEndian(to, size);
-                }
-                return oldAddr;
-            }
+            return oldAddr;
         }
         FreeStoredBlob(oldAddr);
         return StoreProps(data);
+    }
+
+    /// <summary>Number of properties, without decoding them.</summary>
+    public int PropCount(long addr)
+    {
+        if (addr == 0) return 0;
+        // the header is at the beginning of the first page of a chain too, after that of the chain
+        byte* p = R(addr & ~Blobs.ChainFlag) + ((addr & Blobs.ChainFlag) != 0 ? Blobs.ChainHeader : 0);
+        int c = *(int*)(p + 4);
+        return c < 0 ? G.Shapes[~c].Ids.Length : c;
+    }
+
+    /// <summary>Sets (or removes, when null) one property. Returns the new address of the properties.</summary>
+    private long ReplaceProp(long addr, int key, in Value v)
+    {
+        if (addr != 0 && TrySplice(addr, key, v, out long spliced)) return spliced;
+        var map = DecodeProps(addr) ?? new PropertyMap();
+        if (v.IsNull) map.Remove(key);
+        else map.Set(key, v);
+        return ReplaceProps(addr, map);
+    }
+
+    private BinWriter? _value;
+    private byte[] _spliced = [];
+    /// <summary>Last change of shape: the same property is often added to (or removed from) many entities.</summary>
+    private (PropsShape From, int Key, PropsShape To)? _lastShift;
+
+    /// <summary>
+    /// Changes one property copying the others as they are stored: decoding and encoding all of them would cost much more
+    /// than the change when they are many. False when the properties have to be written from scratch: without a shape of
+    /// their own (rare lists of keys), or when nothing is left.
+    /// </summary>
+    private bool TrySplice(long addr, int key, in Value v, out long result)
+    {
+        result = addr;
+        var blob = BlobSpan(addr);
+        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
+        var shape = c < 0 ? G.Shapes[~c] : null;
+        if (shape != null) c = shape.Ids.Length;
+        int at = shape != null ? shape.Find(key) : MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c)).IndexOf(key);
+        bool add = at < 0, remove = v.IsNull;
+        var to = shape;
+        if (add || remove)
+        {
+            if (shape is null || add && remove || remove && c == 1) return false;
+            to = Shift(shape, key, at);
+            if (to is null) return false;
+        }
+        int width = shape != null ? 2 : 4, offsets = shape != null ? 8 : 8 + 4 * c, header = offsets + width * c;
+
+        var w = _value ??= new BinWriter(256);
+        w.Reset();
+        if (!remove) w.WriteValue(v);
+        var value = w.Written;
+        // the values are one after the other, in the order of the keys
+        int end = at + 1 < c && !add ? Offset(blob, at + 1) : EndOf(blob, Offset(blob, c - 1));
+        int start = add ? end : Offset(blob, at);
+        if (!add && !remove && value.Length == end - start && (addr & Blobs.ChainFlag) == 0)
+        {
+            PropsVersion++;
+            value.CopyTo(new Span<byte>(Wr(addr) + start, value.Length));
+            return true;
+        }
+
+        int contentEnd = add || at == c - 1 ? end : EndOf(blob, Offset(blob, c - 1));
+        int count = add ? c + 1 : remove ? c - 1 : c;
+        int moved = width * (count - c), grown = value.Length - (end - start);
+        int len = contentEnd + moved + grown;
+        if (shape != null && len > ushort.MaxValue) return false;
+        if (_spliced.Length < len) _spliced = new byte[Math.Max(1024, 2 * len)];
+        var res = _spliced.AsSpan(0, len);
+        BinaryPrimitives.WriteInt32LittleEndian(res, len);
+        if (to != null)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(res[4..], ~to.Id);
+            var from = MemoryMarshal.Cast<byte, ushort>(blob.Slice(8, 2 * c));
+            var offs = MemoryMarshal.Cast<byte, ushort>(res.Slice(8, 2 * count));
+            int before = add ? c : remove ? at : at + 1;
+            for (int i = 0; i < before; i++) offs[i] = (ushort)(from[i] + moved);
+            if (add) offs[c] = (ushort)(end + moved);
+            else for (int i = at + 1; i < c; i++) offs[remove ? i - 1 : i] = (ushort)(from[i] + moved + grown);
+        }
+        else
+        {
+            blob[4..header].CopyTo(res[4..]);
+            var offs = MemoryMarshal.Cast<byte, int>(res.Slice(offsets, 4 * c));
+            for (int i = at + 1; i < c; i++) offs[i] += grown;
+        }
+        blob[header..start].CopyTo(res[(header + moved)..]);
+        value.CopyTo(res[(start + moved)..]);
+        blob[end..contentEnd].CopyTo(res[(end + moved + grown)..]);
+
+        PropsVersion++;
+        if (TryStayInSlot(addr, len, out int size))
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(res, size);
+            res.CopyTo(new Span<byte>(Wr(addr), len));
+            return true;
+        }
+        FreeStoredBlob(addr);
+        result = StoreBlob(res);
+        return true;
+
+        int Offset(ReadOnlySpan<byte> b, int i) => width == 2
+            ? BinaryPrimitives.ReadUInt16LittleEndian(b[(offsets + 2 * i)..])
+            : BinaryPrimitives.ReadInt32LittleEndian(b[(offsets + 4 * i)..]);
+
+        static int EndOf(ReadOnlySpan<byte> b, int value)
+        {
+            var r = new SpanReader(b, value);
+            r.SkipValue();
+            return r.Pos;
+        }
+    }
+
+    /// <summary>Saved shape with one more key, or without that at position <paramref name="at"/> when it is not negative.</summary>
+    private PropsShape? Shift(PropsShape from, int key, int at)
+    {
+        if (_lastShift is { } last && last.From == from && last.Key == key) return last.To;
+        int[] keys = at < 0 ? [.. from.Ids, key] : [.. from.Ids.AsSpan(0, at), .. from.Ids.AsSpan(at + 1)];
+        var to = G.Shapes.Known(keys);
+        if (to != null) _lastShift = (from, key, to);
+        return to;
+    }
+
+    /// <summary>
+    /// Whether properties that become <paramref name="len"/> bytes long stay where they are, and the length to write
+    /// there: slightly smaller ones do not move, but it must keep telling the size of the slot. The bytes after the last
+    /// value are never read.
+    /// </summary>
+    private bool TryStayInSlot(long addr, int len, out int size)
+    {
+        size = len;
+        if (addr == 0 || (addr & Blobs.ChainFlag) != 0 || len > Blobs.MaxSlot) return false;
+        int old = Blobs.ClassOf(*(int*)R(addr)), now = Blobs.ClassOf(len);
+        if (now == old - 1)
+        {
+            size = Blobs.ClassSize(now) + 1;
+            return true;
+        }
+        return now == old;
     }
 
     public long NodePropsAddr(long id) => NodeAlive(id) ? NR(id)->Props : 0;
@@ -1235,9 +1365,7 @@ internal sealed unsafe class StoreTx
         if (!NodeAlive(id)) throw new CypherRuntimeException($"Node {id} has been deleted");
         ValidatePropertyValue(v);
         long addr = NR(id)->Props;
-        var map = DecodeProps(addr) ?? new PropertyMap();
-        var old = v.IsNull ? map.Remove(key) : map.Set(key, v);
-        if (v.IsNull && old.IsNull) return;
+        if (v.IsNull && !HasProp(addr, key)) return;
         var cat = Catalog;
         if (cat.Indexes.Length > 0)
         {
@@ -1246,16 +1374,20 @@ internal sealed unsafe class StoreTx
             foreach (var l in labels)
                 foreach (var ix in cat.ForLabel(l))
                 {
-                    if (ix.Key != key || SameKey(old, v)) continue;
+                    if (ix.Key != key) continue;
+                    var old = NodeProp(id, key);
+                    if (SameKey(old, v)) continue;
                     CheckUnique(ix, v, id);
                     w ??= new BinWriter(64);
                     IndexRemove(ix, old, id, w);
                     IndexAdd(ix, v, id, w);
                 }
         }
-        long na = ReplaceProps(addr, map);
+        long na = ReplaceProp(addr, key, v);
         if (na != addr) NW(id)->Props = na;
     }
+
+    private bool HasProp(long addr, int key) => addr != 0 && OffsetOf(BlobSpan(addr), key) >= 0;
 
     /// <summary>
     /// Replaces all the properties of a node with <paramref name="map"/>: several changes cost one write of the
@@ -1526,10 +1658,8 @@ internal sealed unsafe class StoreTx
         if (!RelAlive(id)) throw new CypherRuntimeException($"Relationship {id} has been deleted");
         ValidatePropertyValue(v);
         long addr = RR(id)->Props;
-        var map = DecodeProps(addr) ?? new PropertyMap();
-        var old = v.IsNull ? map.Remove(key) : map.Set(key, v);
-        if (v.IsNull && old.IsNull) return;
-        long na = ReplaceProps(addr, map);
+        if (v.IsNull && !HasProp(addr, key)) return;
+        long na = ReplaceProp(addr, key, v);
         if (na != addr) RW(id)->Props = na;
     }
 

@@ -104,6 +104,16 @@ internal static class Mutations
     private static void SetGroup(ExecContext ctx, in Value target, (TokenRef Key, Eval? Value)[] group)
     {
         var store = ctx.Store;
+        if (OneByOne(ctx, target, group.Length))
+        {
+            foreach (var (key, value) in group)
+            {
+                var v = value!(ctx);
+                int k = v.IsNull ? key.Resolve(store) : key.GetOrCreate(store);
+                if (k >= 0) SetProp(ctx, target, k, v);
+            }
+            return;
+        }
         var props = PropsOf(ctx, target) ?? new PropertyMap(group.Length);
         bool changed = false;
         foreach (var (key, value) in group)
@@ -138,8 +148,18 @@ internal static class Mutations
         return true;
     }
 
+    /// <summary>
+    /// Whether few properties change among many: the others are then copied as they are at each change, which costs less
+    /// than decoding and encoding all of them once.
+    /// </summary>
+    private static bool OneByOne(ExecContext ctx, in Value entity, int changes) =>
+        changes == 1 || changes * 4 <= ctx.Store.PropCount(PropsAddr(ctx, entity));
+
+    private static long PropsAddr(ExecContext ctx, in Value entity) =>
+        entity.Kind == ValueKind.Node ? ctx.Store.NodePropsAddr(entity.EntityId) : ctx.Store.RelPropsAddr(entity.EntityId);
+
     private static PropertyMap? PropsOf(ExecContext ctx, in Value entity) =>
-        ctx.Store.DecodeProps(entity.Kind == ValueKind.Node ? ctx.Store.NodePropsAddr(entity.EntityId) : ctx.Store.RelPropsAddr(entity.EntityId));
+        ctx.Store.DecodeProps(PropsAddr(ctx, entity));
 
     private static void CheckEntity(ExecContext ctx, in Value e)
     {
@@ -193,6 +213,15 @@ internal static class Mutations
                         ValueKind.Null => new Dictionary<string, Value>(),
                         _ => throw new CypherRuntimeException($"Expected a map, got {src.Kind}"),
                     };
+                    if (item.Kind == SetKind.MergeMap && OneByOne(ctx, target, map.Count))
+                    {
+                        foreach (var kv in map)
+                        {
+                            int k = kv.Value.IsNull ? store.PropKeys.Lookup(kv.Key) : store.PropKeys.GetOrCreate(kv.Key);
+                            if (k >= 0) SetProp(ctx, target, k, kv.Value);
+                        }
+                        break;
+                    }
                     // all the changes are applied in memory first: writing the properties once per key would be quadratic
                     var props = PropsOf(ctx, target) ?? new PropertyMap(map.Count);
                     bool changed = false;
