@@ -69,9 +69,10 @@ Un database è una **directory**:
   non vengono mai rimappati, quindi la crescita del file non invalida le letture in corso. La memoria residente la
   decide il sistema operativo (page cache): il grafo non deve stare in RAM.
 - **32 bit**: funziona finché il database entra nello spazio di indirizzamento del processo (~1–1,5 GB).
-- **Proprietà**: blob compatti `[chiavi][offset][valori]`. La lettura di una singola proprietà fa una ricerca SIMD
-  sulle chiavi direttamente nella pagina mappata e decodifica solo quel valore. I valori oltre 4 KB vanno in catene di
-  pagine di overflow (documenti JSON grandi a piacere).
+- **Proprietà**: blob compatti `[offset][valori]`. L'elenco delle chiavi è salvato una volta sola per tutti i nodi e le
+  relazioni che hanno le stesse, nello stesso ordine; chi ha un elenco raro porta con sé il proprio. La lettura di una
+  singola proprietà ne trova la posizione con un accesso diretto e decodifica solo quel valore dalla pagina mappata.
+  Oltre 4 KB le proprietà vanno in catene di pagine di overflow (documenti JSON grandi a piacere).
 - **Adiacenza**: liste a blocchi per nodo (out/in). Ogni voce contiene relazione, vicino e tipo, quindi
   un'espansione legge pagine contigue senza toccare i record delle relazioni.
 - **Label**: un bitmap per label (una pagina ogni 65 536 nodi). Le scansioni fanno AND/OR di parole a 64 bit.

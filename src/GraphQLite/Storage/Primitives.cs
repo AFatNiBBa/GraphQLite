@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 
 namespace GraphQLite.Storage;
 
-internal enum TokenKind : byte { Label = 0, RelType = 1, PropKey = 2 }
+internal enum TokenKind : byte { Label = 0, RelType = 1, PropKey = 2, /* a list of property keys: see ShapeTable */ Shape = 3 }
 
 /// <summary>Bidirectional name &lt;-&gt; id dictionary. Lock-free reads, appends under a lock.</summary>
 internal sealed class TokenTable

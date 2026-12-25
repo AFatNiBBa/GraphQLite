@@ -3,11 +3,11 @@ using System.Runtime.InteropServices;
 namespace GraphQLite.Storage;
 
 /// <summary>Database header, stored at the beginning of page 0 of the data space.</summary>
-[StructLayout(LayoutKind.Explicit, Size = 256)]
+[StructLayout(LayoutKind.Explicit, Size = 512)]
 internal unsafe struct Header
 {
     public const ulong MagicValue = 0x3342444750524700UL; // "\0GRPGDB3"
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     [FieldOffset(0)] public ulong Magic;
     [FieldOffset(8)] public int Version;
@@ -20,8 +20,6 @@ internal unsafe struct Header
     [FieldOffset(48)] public long DataPageHigh;
     /// <summary>Head of the list of free data pages (page number).</summary>
     [FieldOffset(56)] public long FreePageHead;
-    /// <summary>Heads of the free-slot lists, one per size class (blob addresses).</summary>
-    [FieldOffset(64)] public fixed long SlotFree[Blobs.SlotClasses];
     /// <summary>Page vector: [2*label] = node count, [2*label+1] = root of the label's bitmap directory.</summary>
     [FieldOffset(128)] public long LabelTable;
     /// <summary>Page vector: relationship count per type.</summary>
@@ -37,6 +35,8 @@ internal unsafe struct Header
     [FieldOffset(184)] public int TokenTailUsed;
     [FieldOffset(188)] public int NextIndexSlot;
     [FieldOffset(192)] public fixed int TokenCounts[3];
+    /// <summary>Heads of the free-slot lists, one per size class (blob addresses). Room for 32 classes.</summary>
+    [FieldOffset(256)] public fixed long SlotFree[Blobs.SlotClasses];
 }
 
 /// <summary>Fixed-size node record (48 bytes, 170 per page).</summary>
@@ -92,15 +92,40 @@ internal struct AdjBlock
 /// <summary>Blob addressing and size classes of the data space.</summary>
 internal static class Blobs
 {
-    /// <summary>Slot classes: 32, 64, 128, 256, 512, 1024, 2048, 4096 bytes. Larger objects use whole pages.</summary>
-    public const int SlotClasses = 8;
+    /// <summary>
+    /// Slot sizes: every power of two (adjacency blocks and hash buckets fill them exactly) and, in between, the largest
+    /// sizes of which a whole number fits in a page. From 256 bytes on they are multiples of 64: a blob that starts in
+    /// the middle of a cache line touches one more, which made scans of wide nodes measurably slower.
+    /// Larger objects use whole pages.
+    /// </summary>
+    private static ReadOnlySpan<ushort> Sizes =>
+    [
+        32, 48, 64, 96, 128, 160, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 896, 1024, 1152, 1344, 1600, 2048, 2688, 4096,
+    ];
+    public const int SlotClasses = 24;
     public const int MaxSlot = 4096;
     /// <summary>Address flag: the property blob is stored in a chain of overflow pages.</summary>
     public const long ChainFlag = 1L << 62;
     public const int ChainHeader = 12; // [long next][int len]
 
-    public static int ClassOf(int size) => size <= 32 ? 0 : BitUtil.Log2Ceil(size) - 5;
-    public static int ClassSize(int c) => 32 << c;
+    /// <summary>Class of each size, by multiples of 16 bytes.</summary>
+    private static readonly byte[] _classes = BuildClasses();
+
+    private static byte[] BuildClasses()
+    {
+        var res = new byte[MaxSlot / 16 + 1];
+        int c = 0;
+        for (int i = 0; i < res.Length; i++)
+        {
+            if (i * 16 > Sizes[c]) c++;
+            res[i] = (byte)c;
+        }
+        return res;
+    }
+
+    /// <param name="size">At most <see cref="MaxSlot"/>.</param>
+    public static int ClassOf(int size) => _classes[(size + 15) >> 4];
+    public static int ClassSize(int c) => Sizes[c];
 
     public static long Addr(long page, int offset) => (page << Pages.Shift) | (uint)offset;
     public static long PageOf(long addr) => (addr & ~ChainFlag) >> Pages.Shift;

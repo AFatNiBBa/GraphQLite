@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text;
 
 namespace GraphQLite.Storage;
@@ -88,20 +89,19 @@ internal sealed unsafe class GraphStore : IDisposable
     public readonly TokenTable Labels = new();
     public readonly TokenTable RelTypes = new();
     public readonly TokenTable PropKeys = new();
+    public readonly ShapeTable Shapes;
     private readonly ConcurrentDictionary<long, Catalog> _catalogs = new();
-    /// <summary>
-    /// Shapes of the entities returned last, by hash of their keys. An entry is just replaced by another one with the
-    /// same place: entities that are all different cannot make it grow.
-    /// </summary>
-    private readonly PropsShape?[] _shapes = new PropsShape?[1024];
-
     /// <summary>
     /// Next node / relationship id. Ids are handed out here rather than from the header page, so that concurrent
     /// transactions never pick the same id and a replayed transaction can reuse the ids it reserved.
     /// </summary>
     internal long NextNodeId, NextRelId;
 
-    private GraphStore(Pager pager) => Pager = pager;
+    private GraphStore(Pager pager)
+    {
+        Pager = pager;
+        Shapes = new(PropKeys);
+    }
 
     public static GraphStore Open(string? path, SyncMode sync)
     {
@@ -165,20 +165,6 @@ internal sealed unsafe class GraphStore : IDisposable
         c = Catalog.Decode(tx.BlobSpan(addr));
         _catalogs[addr] = c;
         return c;
-    }
-
-    /// <summary>The shape of the entities with these properties, in this order.</summary>
-    internal PropsShape ShapeOf(ReadOnlySpan<int> keys)
-    {
-        uint h = (uint)keys.Length;
-        foreach (int k in keys) h = (System.Numerics.BitOperations.RotateLeft(h, 5) ^ (uint)k) * 0x9E3779B1;
-        ref var entry = ref _shapes[h >> 22];
-        var shape = Volatile.Read(ref entry);
-        if (shape != null && keys.SequenceEqual(shape.Ids)) return shape;
-        var ids = keys.ToArray();
-        shape = new PropsShape(ids, Array.ConvertAll(ids, PropKeys.Name));
-        Volatile.Write(ref entry, shape);
-        return shape;
     }
 
     public void Dispose() => Pager.Dispose();
@@ -483,52 +469,70 @@ internal sealed unsafe class StoreTx
                 var kind = (TokenKind)p[off];
                 int id = *(int*)(p + off + 1);
                 int len = *(ushort*)(p + off + 5);
-                var name = Encoding.UTF8.GetString(p + off + 7, len);
-                G.TokensOf(kind).DefineAt(id, name);
+                var data = new ReadOnlySpan<byte>(p + off + 7, len);
+                if (kind == TokenKind.Shape) G.Shapes.DefineAt(id, MemoryMarshal.Cast<byte, int>(data).ToArray());
+                else G.TokensOf(kind).DefineAt(id, Encoding.UTF8.GetString(data));
                 off += 7 + len;
             }
             page = *(long*)p;
         }
-        foreach (var k in new[] { TokenKind.Label, TokenKind.RelType, TokenKind.PropKey })
-            G.TokensOf(k).PersistedCount = G.TokensOf(k).Count;
+        foreach (var k in NameKinds) G.TokensOf(k).PersistedCount = G.TokensOf(k).Count;
+        G.Shapes.PersistedCount = G.Shapes.Count;
     }
 
-    private void PersistTokens()
+    private static readonly TokenKind[] NameKinds = [TokenKind.Label, TokenKind.RelType, TokenKind.PropKey];
+
+    /// <summary>
+    /// Writes the names and shapes that are not in the file yet, and returns how many of each are there once this
+    /// transaction commits: a concurrent transaction may be adding others, which must stay to be written.
+    /// </summary>
+    private (int[] Names, int Shapes) PersistTokens()
     {
-        foreach (var k in new[] { TokenKind.Label, TokenKind.RelType, TokenKind.PropKey })
+        // counted before the names: those of its keys are all written with it
+        int shapes = G.Shapes.Count;
+        var counts = new int[NameKinds.Length];
+        for (int i = 0; i < counts.Length; i++)
         {
-            var t = G.TokensOf(k);
-            int count = t.Count;
-            for (int id = t.PersistedCount; id < count; id++)
+            var t = G.TokensOf(NameKinds[i]);
+            counts[i] = t.Count;
+            for (int id = t.PersistedCount; id < counts[i]; id++)
             {
                 var bytes = Encoding.UTF8.GetBytes(t.Name(id));
                 if (bytes.Length > 4000) throw new GraphQLiteException("Token name too long");
-                int need = 7 + bytes.Length;
-                var h = HW;
-                long tail = h->TokenTail;
-                if (tail == 0 || h->TokenTailUsed + need > Pages.Size)
-                {
-                    long np = AllocPage();
-                    byte* npp = WritePage(np);
-                    *(long*)npp = 0;
-                    *(int*)(npp + 8) = 12;
-                    h = HW;
-                    if (tail != 0) *(long*)WritePage(tail) = np;
-                    else h->TokenHead = np;
-                    h->TokenTail = np;
-                    h->TokenTailUsed = 12;
-                    tail = np;
-                }
-                byte* p = WritePage(tail);
-                int off = HW->TokenTailUsed;
-                p[off] = (byte)k;
-                *(int*)(p + off + 1) = id;
-                *(ushort*)(p + off + 5) = (ushort)bytes.Length;
-                bytes.CopyTo(new Span<byte>(p + off + 7, bytes.Length));
-                HW->TokenTailUsed = off + need;
-                *(int*)(p + 8) = off + need;
+                AppendToken(NameKinds[i], id, bytes);
             }
         }
+        for (int id = G.Shapes.PersistedCount; id < shapes; id++)
+            AppendToken(TokenKind.Shape, id, MemoryMarshal.AsBytes<int>(G.Shapes[id].Ids));
+        return (counts, shapes);
+    }
+
+    private void AppendToken(TokenKind kind, int id, ReadOnlySpan<byte> bytes)
+    {
+        int need = 7 + bytes.Length;
+        var h = HW;
+        long tail = h->TokenTail;
+        if (tail == 0 || h->TokenTailUsed + need > Pages.Size)
+        {
+            long np = AllocPage();
+            byte* npp = WritePage(np);
+            *(long*)npp = 0;
+            *(int*)(npp + 8) = 12;
+            h = HW;
+            if (tail != 0) *(long*)WritePage(tail) = np;
+            else h->TokenHead = np;
+            h->TokenTail = np;
+            h->TokenTailUsed = 12;
+            tail = np;
+        }
+        byte* p = WritePage(tail);
+        int off = HW->TokenTailUsed;
+        p[off] = (byte)kind;
+        *(int*)(p + off + 1) = id;
+        *(ushort*)(p + off + 5) = (ushort)bytes.Length;
+        bytes.CopyTo(new Span<byte>(p + off + 7, bytes.Length));
+        HW->TokenTailUsed = off + need;
+        *(int*)(p + 8) = off + need;
     }
 
     // ================================================================== commit / rollback
@@ -536,10 +540,14 @@ internal sealed unsafe class StoreTx
     public void Commit()
     {
         if (W is null) return;
-        if (W.DirtyCount > 0) PersistTokens();
-        W.Commit();
-        foreach (var k in new[] { TokenKind.Label, TokenKind.RelType, TokenKind.PropKey })
-            G.TokensOf(k).PersistedCount = G.TokensOf(k).Count;
+        if (W.DirtyCount > 0)
+        {
+            var (names, shapes) = PersistTokens();
+            W.Commit();
+            for (int i = 0; i < names.Length; i++) G.TokensOf(NameKinds[i]).PersistedCount = names[i];
+            G.Shapes.PersistedCount = shapes;
+        }
+        else W.Commit(); // the names it added, if any, are left to the next commit that writes
         _nodeIds.Commit();
         _relIds.Commit();
         _ownCatalog = null;
@@ -864,7 +872,7 @@ internal sealed unsafe class StoreTx
 
     // ================================================================== properties
 
-    /// <summary>Blob format: see <see cref="PropsEncoder"/>.</summary>
+    /// <summary>Format: see <see cref="PropsEncoder"/>.</summary>
     private static byte[]? EncodeProps(PropertyMap? m)
     {
         if (m is null || m.Count == 0) return null;
@@ -875,9 +883,104 @@ internal sealed unsafe class StoreTx
         return w.Written.ToArray();
     }
 
-    private static Value GetProp(ReadOnlySpan<byte> blob, int key)
+    /// <summary>Stores encoded properties (<see cref="PropsEncoder"/>), without their keys when their list is a saved one.</summary>
+    private long StoreProps(ReadOnlySpan<byte> data)
+    {
+        if (ShapeFor(data, out int len) is not { } shape) return StoreBlob(data);
+        if (len <= Blobs.MaxSlot)
+        {
+            long a = AllocBlob(len);
+            WriteShaped(new Span<byte>(Wr(a), len), data, shape, len);
+            return a;
+        }
+        var whole = new byte[len];
+        WriteShaped(whole, data, shape, len);
+        return StoreBlob(whole);
+    }
+
+    /// <summary>Shape saved for these encoded properties, and their stored length with or without it.</summary>
+    private PropsShape? ShapeFor(ReadOnlySpan<byte> data, out int len)
+    {
+        int c = BinaryPrimitives.ReadInt32LittleEndian(data[4..]);
+        var keys = MemoryMarshal.Cast<byte, int>(data.Slice(8, 4 * c));
+        len = data.Length;
+        // offsets must fit in 16 bits
+        if (len > ushort.MaxValue) return null;
+        var shape = _lastShape;
+        if (shape is null || !keys.SequenceEqual(shape.Ids))
+        {
+            shape = G.Shapes.ForWrite(keys);
+            if (shape is null) return null;
+            _lastShape = shape;
+        }
+        len -= 6 * c;
+        return shape;
+    }
+
+    private PropsShape? _lastShape;
+
+    /// <summary>
+    /// [int length][int ~shape][ushort offsets[count]][values...]: the encoded properties without their keys. The length
+    /// may be larger than the content (see <see cref="ReplaceProps"/>).
+    /// </summary>
+    private static void WriteShaped(Span<byte> to, ReadOnlySpan<byte> data, PropsShape shape, int length)
+    {
+        int c = shape.Ids.Length, moved = 6 * c;
+        BinaryPrimitives.WriteInt32LittleEndian(to, length);
+        BinaryPrimitives.WriteInt32LittleEndian(to[4..], ~shape.Id);
+        var from = MemoryMarshal.Cast<byte, int>(data.Slice(8 + 4 * c, 4 * c));
+        var offsets = MemoryMarshal.Cast<byte, ushort>(to.Slice(8, 2 * c));
+        int i = 0;
+        for (; i <= c - 8; i += 8)
+        {
+            var move = Vector128.Create(moved);
+            Vector128.Narrow((Vector128.Create(from[i..]) - move).AsUInt32(), (Vector128.Create(from[(i + 4)..]) - move).AsUInt32())
+                .CopyTo(offsets[i..]);
+        }
+        for (; i < c; i++) offsets[i] = (ushort)(from[i] - moved);
+        data[(8 + 8 * c)..].CopyTo(to[(8 + 2 * c)..]);
+    }
+
+    /// <summary>Stored properties, in either format.</summary>
+    private readonly ref struct PropsView
+    {
+        public readonly ReadOnlySpan<int> Keys;
+        /// <summary>Null when the entity carries its own keys.</summary>
+        public readonly PropsShape? Shape;
+        private readonly ReadOnlySpan<byte> _blob;
+
+        public PropsView(GraphStore g, ReadOnlySpan<byte> blob)
+        {
+            _blob = blob;
+            int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
+            if (c < 0)
+            {
+                Shape = g.Shapes[~c];
+                Keys = Shape.Ids;
+            }
+            else Keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
+        }
+
+        public Value this[int i]
+        {
+            get
+            {
+                int off = Shape != null
+                    ? BinaryPrimitives.ReadUInt16LittleEndian(_blob[(8 + 2 * i)..])
+                    : BinaryPrimitives.ReadInt32LittleEndian(_blob[(8 + 4 * Keys.Length + 4 * i)..]);
+                return new SpanReader(_blob, off).ReadValue();
+            }
+        }
+    }
+
+    private Value GetProp(ReadOnlySpan<byte> blob, int key)
     {
         int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
+        if (c < 0)
+        {
+            int at = G.Shapes[~c].Find(key);
+            return at < 0 ? Value.Null : new SpanReader(blob, BinaryPrimitives.ReadUInt16LittleEndian(blob[(8 + 2 * at)..])).ReadValue();
+        }
         var keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
         int i = keys.IndexOf(key);
         if (i < 0) return Value.Null;
@@ -888,38 +991,24 @@ internal sealed unsafe class StoreTx
     public PropertyMap? DecodeProps(long addr)
     {
         if (addr == 0) return null;
-        var blob = BlobSpan(addr);
-        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
-        var m = new PropertyMap(c);
-        var keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
-        for (int i = 0; i < c; i++)
-        {
-            int off = BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
-            m.Append(keys[i], new SpanReader(blob, off).ReadValue());
-        }
+        var props = new PropsView(G, BlobSpan(addr));
+        var m = new PropertyMap(props.Keys.Length);
+        for (int i = 0; i < props.Keys.Length; i++) m.Append(props.Keys[i], props[i]);
         return m;
     }
 
     public int[] PropKeysOf(long addr)
     {
         if (addr == 0) return [];
-        var blob = BlobSpan(addr);
-        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
-        return MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c)).ToArray();
+        return new PropsView(G, BlobSpan(addr)).Keys.ToArray();
     }
 
     public Dictionary<string, Value> PropsDict(long addr)
     {
         if (addr == 0) return new Dictionary<string, Value>(0);
-        var blob = BlobSpan(addr);
-        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
-        var d = new Dictionary<string, Value>(c);
-        var keys = MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c));
-        for (int i = 0; i < c; i++)
-        {
-            int off = BinaryPrimitives.ReadInt32LittleEndian(blob[(8 + 4 * c + 4 * i)..]);
-            d[PropKeys.Name(keys[i])] = new SpanReader(blob, off).ReadValue();
-        }
+        var props = new PropsView(G, BlobSpan(addr));
+        var d = new Dictionary<string, Value>(props.Keys.Length);
+        for (int i = 0; i < props.Keys.Length; i++) d[PropKeys.Name(props.Keys[i])] = props[i];
         return d;
     }
 
@@ -927,12 +1016,10 @@ internal sealed unsafe class StoreTx
     private EntityProps Props(long addr)
     {
         if (addr == 0) return EntityProps.Empty;
-        var blob = BlobSpan(addr);
-        int c = BinaryPrimitives.ReadInt32LittleEndian(blob[4..]);
-        var offsets = MemoryMarshal.Cast<byte, int>(blob.Slice(8 + 4 * c, 4 * c));
-        var values = new Value[c];
-        for (int i = 0; i < values.Length; i++) values[i] = new SpanReader(blob, offsets[i]).ReadValue();
-        return new EntityProps(G.ShapeOf(MemoryMarshal.Cast<byte, int>(blob.Slice(8, 4 * c))), values);
+        var props = new PropsView(G, BlobSpan(addr));
+        var values = new Value[props.Keys.Length];
+        for (int i = 0; i < values.Length; i++) values[i] = props[i];
+        return new EntityProps(props.Shape ?? G.Shapes.ForRead(props.Keys), values);
     }
 
     private long ReplaceProps(long oldAddr, PropertyMap? m)
@@ -943,17 +1030,31 @@ internal sealed unsafe class StoreTx
             FreeStoredBlob(oldAddr);
             return 0;
         }
-        if (oldAddr != 0 && (oldAddr & Blobs.ChainFlag) == 0 && data.Length <= Blobs.MaxSlot)
+        var shape = ShapeFor(data, out int len);
+        if (oldAddr != 0 && (oldAddr & Blobs.ChainFlag) == 0 && len <= Blobs.MaxSlot)
         {
-            int oldLen = *(int*)R(oldAddr);
-            if (Blobs.ClassOf(oldLen) == Blobs.ClassOf(data.Length))
+            int old = Blobs.ClassOf(*(int*)R(oldAddr)), now = Blobs.ClassOf(len), size = len;
+            if (now == old - 1)
             {
-                data.CopyTo(new Span<byte>(Wr(oldAddr), data.Length));
+                // Slightly smaller: stay in the slot, instead of moving at every small change. The length must keep
+                // telling the size of the slot; the bytes after the last value are never read
+                size = Blobs.ClassSize(now) + 1;
+                now = old;
+            }
+            if (now == old)
+            {
+                var to = new Span<byte>(Wr(oldAddr), len);
+                if (shape != null) WriteShaped(to, data, shape, size);
+                else
+                {
+                    data.CopyTo(to);
+                    BinaryPrimitives.WriteInt32LittleEndian(to, size);
+                }
                 return oldAddr;
             }
         }
         FreeStoredBlob(oldAddr);
-        return StoreBlob(data);
+        return StoreProps(data);
     }
 
     public long NodePropsAddr(long id) => NodeAlive(id) ? NR(id)->Props : 0;
@@ -1028,7 +1129,7 @@ internal sealed unsafe class StoreTx
         if (labels != null) WriteLabels(id, labels);
         if (!props.IsEmpty)
         {
-            long pa = StoreBlob(props);
+            long pa = StoreProps(props);
             NW(id)->Props = pa;
         }
         if (labels != null)
@@ -1280,7 +1381,7 @@ internal sealed unsafe class StoreTx
         var h = HW;
         if (id >= h->RelHigh) h->RelHigh = id + 1;
         h->RelCount++;
-        long pa = props.IsEmpty ? 0 : StoreBlob(props);
+        long pa = props.IsEmpty ? 0 : StoreProps(props);
         var r = RW(id);
         r->Flags = RelRec.InUse;
         r->Type = type;

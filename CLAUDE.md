@@ -4,7 +4,7 @@ Graph database **embedded** (in-process, come SQLite) per .NET 10, interrogabile
 Obiettivo dichiarato dall'utente: **il più veloce possibile**, sfruttando le funzionalità moderne di .NET (`Span`, `unsafe`, SIMD, memory-mapped file), con **letture concorrenti illimitate** e grafi più grandi della RAM.
 Il `README.md` (in italiano) descrive funzionalità, prestazioni e limiti per l'utente finale: tenerlo allineato quando cambiano.
 Il `TODO.md` raccoglie le proposte di miglioramento non ancora fatte: aggiungerci quelle nuove, togliere quelle completate.
-Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'utente). Restano col vecchio nome, apposta, il magic su disco `"\0GRPGDB3"` in `Header` (cambiarlo renderebbe illeggibili i database esistenti) e il prefisso `GB:` dei bookmark Bolt.
+Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'utente). Restano col vecchio nome, apposta, il magic su disco `"\0GRPGDB3"` in `Header` e il prefisso `GB:` dei bookmark Bolt.
 
 ## Stack
 - .NET 10, C# `latest`, `AllowUnsafeBlocks`, `IsAotCompatible`, `InvariantGlobalization`, nessuna dipendenza esterna nella libreria
@@ -23,7 +23,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 ## Struttura
 - `src/GraphQLite/Storage`:
   - `Pager.cs`: `SegmentedSpace` (mmap a segmenti), `PageVersion` / `PageTable<T>` (overlay MVCC), `Pager`, `WriteTx` (copy-on-write, savepoint), `Wal`
-  - `Layout.cs`: `Header` (256 byte), `NodeRec` (48 byte), `RelRec` (32 byte), `AdjBlock`, helper dei blob
+  - `Layout.cs`: `Header` (512 byte), `NodeRec` (48 byte), `RelRec` (32 byte), `AdjBlock`, helper dei blob
   - `GraphStore.cs`: `IndexDef`, `Catalog`, `GraphStore`, `StoreTx` (tutto l'accesso ai record e tutte le mutazioni)
   - `BTree.cs`: chiavi order-preserving (`IndexKeys`) e B+tree
   - `HashIndex.cs`: indice hash (linear hashing) affiancato al B+tree degli indici unique
@@ -95,8 +95,14 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
   - chi legge in anticipo deve rimettere in `ctx.Row` la riga lasciata dall'input prima di richiamarlo (`_inputRow`)
   - le prime 64 righe passano dirette; sotto i 256 byte medi per riga il parallelismo si spegne
   - `Planner.MoveSetIntoCreate` trasforma `CREATE (n) SET n = r` in una `CREATE` con le proprietà
+- Formato delle proprietà su disco (`PropsEncoder`, `StoreTx.StoreProps` / `WriteShaped`, lettura con `PropsView` e `GetProp`), due varianti distinte dal segno del secondo `int`:
+  - con le proprie chiavi: `[len][n][id chiavi int*n][offset int*n][valori]`. È quella prodotta da `PropsEncoder` (anche nei worker, che non hanno lo store) e quella di ripiego
+  - con l'elenco condiviso: `[len][~id forma][offset ushort*n][valori]`. La conversione avviene solo quando si scrive nella pagina
+  - l'elenco si salva (`ShapeTable`) solo dopo 8 incontri, massimo 1024 elenchi da 1000 chiavi: dati irregolari costano quanto prima. Le forme seguono le regole dei token: solo aggiunte, anche da transazioni annullate, e salvate nel log dei token dal primo commit che scrive (`PersistTokens`, che conta le forme **prima** dei nomi e fa avanzare `PersistedCount` solo per ciò che ha scritto davvero: prima un commit vuoto dopo un rollback perdeva i nomi)
+  - `len` può essere più grande del contenuto: un blob che scende di una sola classe resta nel suo slot e `len` deve continuare a indicarne la classe
+  - classi degli slot (`Blobs.Sizes`): tutte le potenze di due (le usano adiacenza e `HashIndex`) più misure intermedie; da 256 byte in su multiple di 64, perché con slot non allineati alle linee di cache le scansioni di nodi larghi rallentavano del 20%
 - Le proprietà di un'entità stanno in un blob unico: ogni scrittura lo decodifica e lo ricodifica tutto, quindi più proprietà vanno sempre applicate in memoria e scritte **una volta** (`StoreTx.ReplaceNodeProps` / `ReplaceRelProps`), mai con un `SetNodeProp` per chiave (era quadratico: 60 proprietà = 17× più lento). `SET n = mappa` / `+=` lo fanno sempre; `SET n.a = …, n.b = …` e `REMOVE n.a, n.b` solo se `Planner.CompileSetItems` può raggruppare (`CompiledSetItem.Group`): le assegnazioni sono sequenziali, quindi un valore che potrebbe leggere una proprietà già assegnata nel gruppo (`ReadsOnlyOther`) lo interrompe. Una funzione nuova va in `ValueFunctions` solo se non legge le proprietà delle entità che riceve
-- Proprietà dei nodi e delle relazioni **restituiti** (`EntityProps`): solo l'array dei valori, più una `PropsShape` (nomi, e indice hash creato dopo qualche ricerca se sono più di 8) condivisa tra le entità con le stesse chiavi nello stesso ordine. Le forme stanno in `GraphStore.ShapeOf`, tabella fissa senza lock: una collisione sostituisce la voce, quindi due entità uguali possono avere forme diverse (non confrontarle mai per riferimento). I nomi sono condivisi: non esporre mai l'array. Dentro la query `n.x` legge dalla pagina e non crea mappe
+- Proprietà dei nodi e delle relazioni **restituiti** (`EntityProps`): solo l'array dei valori, più una `PropsShape` (nomi, e indice hash creato dopo qualche ricerca se sono più di 8) condivisa tra le entità con le stesse chiavi nello stesso ordine. La forma è quella salvata (`ShapeTable`) o, per le entità che portano il proprio elenco, `ShapeTable.ForRead`: tabella fissa senza lock, una collisione sostituisce la voce, quindi due entità uguali possono avere forme diverse (non confrontarle mai per riferimento). I nomi sono condivisi: non esporre mai l'array. Dentro la query `n.x` legge dalla pagina e non crea mappe
 - Le pagine private (copy-on-write, overlay, recovery) si allocano con `Pages.Alloc` / `Pages.Free`, che usano un pool: mai `NativeMemory` direttamente
 
 ## Trappole (invarianti da rispettare)
