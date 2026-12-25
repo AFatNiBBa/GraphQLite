@@ -4,7 +4,6 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
 
 ## Prestazioni
 
-- **Più campi della stessa sottomappa in una passata.** `n.m.a, n.m.b, …` scorre la mappa una volta per campo (`NestedPath`). È molto meglio che costruirla ogni volta, ma se i campi letti sono tanti (circa metà di una mappa da 30, tutti in una da 10) conviene `WITH n.m AS m`, che la costruisce una volta sola. Il planner potrebbe raccogliere i percorsi con la stessa radice e leggerli insieme; attenzione alla valutazione pigra (`CASE`, `AND`) e alle scritture in mezzo.
 - **Forme condivise per le altre mappe.** I nodi e le relazioni restituiti condividono i nomi delle proprietà (`PropsShape`); `properties(n)`, `n {.*}`, le sottomappe e le mappe letterali (`{a: 1, b: n.x}`, la cui forma è nota già nel piano) creano ancora un `Dictionary` ciascuna. Richiede di cambiare il tipo interno delle mappe di `Value`.
 - **Array delle label condivisi.** Ogni `Node` materializzato alloca il proprio array di label: si potrebbero internare per combinazione di label (stesso set → stessa istanza immutabile).
 - **Parallelismo oltre il piano principale.** Oggi `GatherOp` / `SortOp` / `AggregateOp` parallelizzano solo sopra uno scan di nodi (`IPartitionedScan`) e `Planner.Parallelize` agisce solo sul piano principale delle query di sola lettura. Restano sequenziali:

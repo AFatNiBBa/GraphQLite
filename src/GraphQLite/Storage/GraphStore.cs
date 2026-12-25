@@ -395,6 +395,7 @@ internal sealed unsafe class StoreTx
 
     public void FreeStoredBlob(long addr)
     {
+        PropsVersion++;
         if (addr == 0) return;
         if ((addr & Blobs.ChainFlag) != 0)
         {
@@ -541,6 +542,7 @@ internal sealed unsafe class StoreTx
     public void Commit()
     {
         if (W is null) return;
+        PropsVersion++;
         if (W.DirtyCount > 0)
         {
             var (names, shapes) = PersistTokens();
@@ -557,6 +559,7 @@ internal sealed unsafe class StoreTx
 
     public void Abort()
     {
+        PropsVersion++;
         W?.Abort();
         _nodeIds.Abort(ref G.NextNodeId);
         _relIds.Abort(ref G.NextRelId);
@@ -576,6 +579,7 @@ internal sealed unsafe class StoreTx
 
     public void RollbackStatement()
     {
+        PropsVersion++;
         W?.RollbackToSavepoint();
         _nodeIds.RollbackStatement(ref G.NextNodeId);
         _relIds.RollbackStatement(ref G.NextRelId);
@@ -1000,20 +1004,33 @@ internal sealed unsafe class StoreTx
     /// it gets to. It stops before a step that is not a key of a map or an item of a list.
     /// </summary>
     /// <param name="at">Step of the property; on return, the last step done.</param>
-    public Value NestedProp(in Value entity, int key, PathStep[] steps, ref int at)
+    public Value NestedProp(ExecContext ctx, in Value entity, int key, NestedPath path, ref int at)
     {
         long addr = key < 0 ? 0 : entity.Kind == ValueKind.Node ? NodePropsAddr(entity.EntityId) : RelPropsAddr(entity.EntityId);
         if (addr == 0) return Value.Null;
-        var blob = BlobSpan(addr);
+        var blob = ctx.PropsBlob(addr);
         int off = OffsetOf(blob, key);
         if (off < 0) return Value.Null;
+        var steps = path.Steps;
         var r = new SpanReader(blob, off);
         for (; at + 1 < steps.Length; at++)
         {
             var step = steps[at + 1];
             var kind = r.PeekKind();
             bool found;
-            if (kind == ValueKind.Map && step.Key != null) found = r.TryEnterKey(step.Utf8);
+            if (kind == ValueKind.Map && step.Key != null)
+            {
+                var node = path.Nodes[at];
+                if (node.Wanted.Length == 1) found = r.TryEnterKey(step.Utf8);
+                // found at once: a filter often stops here, and the state of a scan would be of no use
+                else if (r.TryEnterFirstKey(step.Utf8)) found = true;
+                else
+                {
+                    off = ctx.ScanOf(node).Find(entity, PropsVersion, blob, r.Pos, path.Nodes[at + 1].WantedIndex);
+                    found = off >= 0;
+                    r.Pos = off;
+                }
+            }
             else if (kind == ValueKind.List && step.Key is null) found = r.TryEnterItem(step.Position);
             else break;
             if (found) continue;
@@ -1057,8 +1074,12 @@ internal sealed unsafe class StoreTx
         return new EntityProps(props.Shape ?? G.Shapes.ForRead(props.Keys), values);
     }
 
+    /// <summary>Changes whenever the stored properties of an entity may have changed for this transaction.</summary>
+    public long PropsVersion { get; private set; }
+
     private long ReplaceProps(long oldAddr, PropertyMap? m)
     {
+        PropsVersion++;
         var data = EncodeProps(m);
         if (data is null)
         {

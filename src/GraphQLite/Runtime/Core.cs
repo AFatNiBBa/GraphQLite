@@ -148,6 +148,34 @@ internal sealed class ExecContext
         return w;
     }
 
+    private MapScan?[] _scans = [];
+
+    /// <summary>State of the scan of the maps found at this place.</summary>
+    public MapScan ScanOf(PathNode node)
+    {
+        if (node.Index >= _scans.Length) Array.Resize(ref _scans, Math.Max(8, 2 * node.Index));
+        return _scans[node.Index] ??= new MapScan(node);
+    }
+
+    private byte[]? _chained;
+    private long _chainedAddr, _chainedVersion;
+
+    /// <summary>
+    /// Stored properties to look into. Those that do not fit in a slot have to be put together: the last ones are kept,
+    /// for the next path that reads them.
+    /// </summary>
+    public ReadOnlySpan<byte> PropsBlob(long addr)
+    {
+        if ((addr & Blobs.ChainFlag) == 0) return Store.BlobSpan(addr);
+        if (_chained is null || _chainedAddr != addr || _chainedVersion != Store.PropsVersion)
+        {
+            _chained = Store.BlobSpan(addr).ToArray();
+            _chainedAddr = addr;
+            _chainedVersion = Store.PropsVersion;
+        }
+        return _chained;
+    }
+
     /// <summary>Work still running on other threads for this statement (see <see cref="StopBackground"/>).</summary>
     private List<Action>? _background;
 

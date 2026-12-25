@@ -94,6 +94,59 @@ public class NestedPathTests
         Assert.True(values > 200 && errors > 50, $"{values} values, {errors} errors");
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void Many_Paths_Together_Give_The_Same_As_One_By_One(int parallelism)
+    {
+        var rnd = new Random(11);
+        using var db = GraphDatabase.OpenInMemory(new DatabaseOptions { MaxDegreeOfParallelism = parallelism });
+        // same keys in the same order for most nodes, then other orders, missing keys, other types, and more than a slot
+        var rows = Enumerable.Range(0, 40000).Select(i =>
+        {
+            var keys = Enumerable.Range(0, 12).Select(k => "k" + k).ToArray();
+            if (i % 5 == 0) rnd.Shuffle(keys);
+            var m = keys.Where(_ => i % 7 != 0 || rnd.Next(2) == 0).ToDictionary(k => k, k => Value.FromInt(rnd.Next(1000)));
+            if (i % 3 == 0) m["k5"] = Value.FromMap(m.Where(x => x.Key != "k5").ToDictionary(x => x.Key, x => x.Value));
+            if (i % 1000 == 0) m["k2"] = Value.FromString(new string('x', 6000));
+            var row = new Dictionary<string, Value> { ["i"] = Value.FromInt(i) };
+            if (i % 11 != 0) row["m"] = Value.FromMap(m);
+            return (object)Value.FromMap(row);
+        }).ToList();
+        db.Execute("UNWIND $rows AS r CREATE (n:N) SET n = r", new Dictionary<string, object?> { ["rows"] = rows });
+        string[] paths = ["n.m.k3", "n.m.k9", "n.m.k0", "n.m.k3", "n.m['k11']", "n.m.k2", "n.m.zzz"];
+        string together = string.Join(", ", paths);
+        var got = db.Execute($"MATCH (n:N) WHERE n.m.k7 IS NULL OR n.m.k7 % 3 > 0 RETURN n.i AS i, [{together}] AS v ORDER BY i");
+        var want = db.Execute($"MATCH (n:N) WITH n.i AS i, coalesce(n.m, null) AS m WHERE m.k7 IS NULL OR m.k7 % 3 > 0 RETURN i, [{together.Replace("n.m", "m")}] AS v ORDER BY i");
+        Assert.True(got.Count > 20000);
+        Assert.Equal(want.Select(r => r.ToString()), got.Select(r => r.ToString()));
+        // two levels, and two entities that take turns
+        const string two = "MATCH (n:N) WHERE n.i % 3 = 0 AND n.i < 9000 MATCH (o:N) WHERE id(o) = id(n) + 3 ";
+        Assert.Equal(
+            db.Execute(two + "WITH n.i AS i, coalesce(n.m, null) AS a, coalesce(o.m, null) AS b RETURN i, a.k5.k1 AS p, b.k5.k1 AS q, a.k5.k8 AS r, b.k5.k8 AS s, a.k1 AS t ORDER BY i").Select(r => r.ToString()),
+            db.Execute(two + "RETURN n.i AS i, n.m.k5.k1 AS p, o.m.k5.k1 AS q, n.m.k5.k8 AS r, o.m.k5.k8 AS s, n.m.k1 AS t ORDER BY i").Select(r => r.ToString()));
+    }
+
+    [Fact]
+    public void Positions_Are_Forgotten_After_A_Write()
+    {
+        using var db = GraphDatabase.OpenInMemory();
+        db.Execute("CREATE (:N {m: {a: 1, b: 2, c: 3}})");
+        const string all = "[n.m.a, n.m.b, n.m.c]";
+        string Run(string q) => db.Execute(q)[0]["v"].ToString();
+        Assert.Equal("[[1, 2, 3], ['a longer value', 2, 3]]", Run($"MATCH (n:N) WITH n, {all} AS x SET n.m.a = 'a longer value' RETURN [x, {all}] AS v"));
+        Assert.Equal("[null, 2, 3]", Run($"MATCH (n:N) WITH n, {all} AS x REMOVE n.m.a RETURN {all} AS v"));
+        Assert.Equal("[9, 8, null]", Run($"MATCH (n:N) WITH n, {all} AS x SET n.m = {{b: 8, a: 9}} RETURN {all} AS v"));
+        // the same node once per row, changed by the previous one
+        Assert.Equal("[10, 11, 12]", Run("MATCH (n:N) UNWIND [1, 2, 3] AS i SET n.m.a = n.m.a + 1, n.m.b = n.m.a RETURN collect(n.m.a) AS v"));
+        Assert.Equal("[null, null, null]", Run($"MATCH (n:N) WITH n, {all} AS x SET n.m = null RETURN {all} AS v"));
+        // batches that commit in the middle of the query
+        db.Execute("MATCH (n) DELETE n");
+        db.Execute("UNWIND range(1, 50) AS i CREATE (:B {m: {a: i, b: i}})");
+        db.Execute("MATCH (n:B) CALL { WITH n WITH n, n.m.a + n.m.b AS s SET n.m.a = s, n.m.c = n.m.a + n.m.b } IN TRANSACTIONS OF 7 ROWS");
+        Assert.Equal(0L, db.Execute("MATCH (n:B) WHERE n.m.a <> 2 * n.m.b OR n.m.c <> 3 * n.m.b RETURN count(*) AS c").Scalar<long>());
+    }
+
     [Fact]
     public void Works_In_Every_Clause()
     {

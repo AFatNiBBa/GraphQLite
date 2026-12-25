@@ -44,10 +44,18 @@ internal sealed partial class Planner
         for (int i = 0; i < steps.Count; i++)
             if (steps[i].Key is { } key) ReadsProp(parents[i], key, s.Vars);
         steps.Reverse();
-        var path = new NestedPath([.. steps]);
+        if (!_pathRoots.TryGetValue(root.Text, out var node)) _pathRoots[root.Text] = node = new PathNode(_pathNodes++);
+        var path = new NestedPath([.. steps], steps.Select(x => node = node.Next(x, ref _pathNodes)).ToArray());
         var start = Compile(root, s);
         return ctx => path.Eval(ctx, start(ctx));
     }
+
+    /// <summary>
+    /// Where the paths of the plan start, by text. Two variables of different clauses may have the same name: they share
+    /// the scans, which check the entity anyway.
+    /// </summary>
+    private readonly Dictionary<string, PathNode> _pathRoots = [];
+    private int _pathNodes;
 
     private static PathStep? ConstantStep(Expr index) => index switch
     {

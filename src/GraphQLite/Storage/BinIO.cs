@@ -348,6 +348,13 @@ internal ref struct SpanReader
         while ((_s[Pos++] & 0x80) != 0) { }
     }
 
+    public ReadOnlySpan<byte> ReadStringBytes()
+    {
+        int len = ReadVarInt32();
+        Pos += len;
+        return _s.Slice(Pos - len, len);
+    }
+
     private void SkipString()
     {
         int len = ReadVarInt32();
@@ -366,6 +373,15 @@ internal ref struct SpanReader
             if (found) return true;
             SkipValue();
         }
+        return false;
+    }
+
+    /// <summary>In a map, moves to the value of a key if it is the first one; otherwise does not move.</summary>
+    public bool TryEnterFirstKey(ReadOnlySpan<byte> key)
+    {
+        int map = Pos++;
+        if (ReadVarInt32() > 0 && ReadStringBytes().SequenceEqual(key)) return true;
+        Pos = map;
         return false;
     }
 
