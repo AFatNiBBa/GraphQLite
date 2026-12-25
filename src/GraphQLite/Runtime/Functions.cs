@@ -76,11 +76,7 @@ internal static class Functions
                 {
                     if (v.IsNull) return Value.Null;
                     if (v.Kind != ValueKind.Node) throw Err("labels", $"expected a node, got {v.Kind}");
-                    var ls = ctx.Store.NodeLabels(v.EntityId);
-                    if (ls.Length == 0) return Value.EmptyList;
-                    var r = new Value[ls.Length];
-                    for (int i = 0; i < ls.Length; i++) r[i] = Value.FromString(ctx.Store.Labels.Name(ls[i]));
-                    return Value.FromList(r);
+                    return ctx.Store.LabelList(v.EntityId);
                 });
             case "type":
                 return F1(name, a, (ctx, v) =>

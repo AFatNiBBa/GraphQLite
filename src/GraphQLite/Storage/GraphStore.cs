@@ -91,6 +91,7 @@ internal sealed unsafe class GraphStore : IDisposable
     public readonly TokenTable RelTypes = new();
     public readonly TokenTable PropKeys = new();
     public readonly ShapeTable Shapes;
+    public readonly LabelSets LabelSets;
     private readonly ConcurrentDictionary<long, Catalog> _catalogs = new();
     /// <summary>
     /// Next node / relationship id. Ids are handed out here rather than from the header page, so that concurrent
@@ -102,6 +103,7 @@ internal sealed unsafe class GraphStore : IDisposable
     {
         Pager = pager;
         Shapes = new(PropKeys);
+        LabelSets = new(Labels);
     }
 
     public static GraphStore Open(string? path, SyncMode sync)
@@ -796,6 +798,44 @@ internal sealed unsafe class StoreTx
         var res = new int[n->LabelCount];
         for (int i = 0; i < res.Length; i++) res[i] = n->Labels[i];
         return res;
+    }
+
+    /// <summary>Names of the labels of a node, shared with other nodes when possible.</summary>
+    public IReadOnlyList<string> LabelNames(long id)
+    {
+        if (SharedLabels(id) is { } set) return set.Names;
+        var labels = LabelsInRecord(id);
+        if (labels.IsEmpty) return Array.ConvertAll(NodeLabels(id), Labels.Name);
+        var names = new string[labels.Length];
+        for (int i = 0; i < names.Length; i++) names[i] = Labels.Name(labels[i]);
+        return names;
+    }
+
+    /// <summary>Empty also when the labels are stored apart. Valid until the next write.</summary>
+    private ReadOnlySpan<ushort> LabelsInRecord(long id)
+    {
+        if (!NodeAlive(id)) return [];
+        var n = NR(id);
+        return (n->Flags & NodeRec.LabelOverflow) != 0 ? [] : new ReadOnlySpan<ushort>(n->Labels, n->LabelCount);
+    }
+
+    /// <summary><see cref="LabelNames"/> as a Cypher list.</summary>
+    public Value LabelList(long id)
+    {
+        if (SharedLabels(id) is { } set) return set.List;
+        var labels = NodeLabels(id);
+        if (labels.Length == 0) return Value.EmptyList;
+        var names = new Value[labels.Length];
+        for (int i = 0; i < names.Length; i++) names[i] = Value.FromString(Labels.Name(labels[i]));
+        return Value.FromList(names);
+    }
+
+    private LabelSet? SharedLabels(long id)
+    {
+        if (!NodeAlive(id)) return null;
+        var n = NR(id);
+        if ((n->Flags & NodeRec.LabelOverflow) != 0) return G.LabelSets.Of(id, new ReadOnlySpan<int>(R(n->LabelBlob) + 4, n->LabelBlobCount));
+        return n->LabelCount == 0 ? null : G.LabelSets.Of(id, LabelSets.KeyOf(Unsafe.ReadUnaligned<ulong>(n->Labels), n->LabelCount));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1677,8 +1717,7 @@ internal sealed unsafe class StoreTx
     public Node MaterializeNode(long id)
     {
         if (!NodeAlive(id)) return new Node(id, Array.Empty<string>(), EntityProps.Empty);
-        var labels = NodeLabels(id);
-        return new Node(id, Array.ConvertAll(labels, Labels.Name), Props(NR(id)->Props));
+        return new Node(id, LabelNames(id), Props(NR(id)->Props));
     }
 
     public Relationship MaterializeRel(long id)

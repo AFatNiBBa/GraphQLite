@@ -119,7 +119,8 @@ public readonly struct Value : IEquatable<Value>
 
     public string AsString() => Kind == ValueKind.String ? (string)Obj! : throw TypeError("String");
 
-    public IReadOnlyList<Value> AsList() => Kind == ValueKind.List ? (Value[])Obj! : throw TypeError("List");
+    // wrapped: the array may be shared with other values, also of other queries
+    public IReadOnlyList<Value> AsList() => Kind == ValueKind.List ? Array.AsReadOnly((Value[])Obj!) : throw TypeError("List");
 
     public ReadOnlySpan<Value> AsListSpan() => Kind == ValueKind.List ? (Value[])Obj! : throw TypeError("List");
 
