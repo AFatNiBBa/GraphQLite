@@ -158,6 +158,26 @@ internal sealed unsafe class SegmentedSpace : IDisposable
         _file.Flush(true);
     }
 
+    /// <summary>
+    /// Starts writing the segments completely below page <paramref name="to"/>, from <paramref name="segment"/> on (moved
+    /// forward). They are durable only after <see cref="Flush(long, long)"/>, which then has less to do. Null when there
+    /// is nothing to write.
+    /// </summary>
+    public Action? FlushAhead(ref int segment, long to)
+    {
+        if (_file is null) return null;
+        int first = segment;
+        while (segment < _views.Count && SegStart(segment) + SegPages(segment) <= to) segment++;
+        if (segment == first) return null;
+        var views = _views.GetRange(first, segment - first); // the list may grow meanwhile
+        return () =>
+        {
+            foreach (var v in views) v.Flush();
+        };
+    }
+
+    public static int SegmentOf(long page) => SegOf(page);
+
     /// <summary>Test hook: what the operating system has of the file, flushed or not.</summary>
     internal byte[] FileImage() => Pager.FileImage(_file!.SafeFileHandle);
 
@@ -374,10 +394,10 @@ internal sealed unsafe class Pager : IDisposable
     /// </para>
     /// </summary>
     /// <returns>True when the pages were written: they need no frame and no version.</returns>
-    private bool WriteDirect(List<(long Key, nint Ptr)> dirty, long high)
+    private bool WriteDirect(List<(long Key, nint Ptr)> dirty, long high, (long From, long To) early)
     {
         if (high == 0) return false; // the header itself does not exist yet
-        long from = long.MaxValue, to = 0;
+        var (from, to) = early;
         var pages = new List<(long Page, nint Ptr)>();
         foreach (var (key, ptr) in dirty)
         {
@@ -386,7 +406,18 @@ internal sealed unsafe class Pager : IDisposable
             from = Math.Min(from, key);
             to = Math.Max(to, key + 1);
         }
-        if (pages.Count < DirectPages) return false;
+        if (pages.Count < DirectPages && early.To == 0) return false;
+        CopyToData(pages, to);
+        AfterFileStep?.Invoke(null);
+        WaitEarlyFlush();
+        // before the frame, whatever the SyncMode: a power loss could keep the frame and lose the pages
+        Spaces[(int)Space.Data].Flush(from, to);
+        AfterFileStep?.Invoke("data");
+        return true;
+    }
+
+    private void CopyToData(List<(long Page, nint Ptr)> pages, long to)
+    {
         var data = Spaces[(int)Space.Data];
         data.EnsurePages(to); // safe with active readers: they never reach pages above the header of their snapshot
         const int block = 256;
@@ -395,11 +426,49 @@ internal sealed unsafe class Pager : IDisposable
             int end = Math.Min(pages.Count, (b + 1) * block);
             for (int i = b * block; i < end; i++) Pages.Copy((byte*)pages[i].Ptr, data.PagePtr(pages[i].Page));
         });
+    }
+
+    /// <summary>
+    /// New data pages waiting in the exclusive transaction above which they go to the data file before the commit
+    /// (<see cref="WriteEarly"/>).
+    /// </summary>
+    internal int EarlyPages = 2048;
+    private Task _earlyFlush = Task.CompletedTask;
+    /// <summary>Test hook: runs in the background before each early flush.</summary>
+    internal Action? EarlyFlushStarts;
+
+    /// <summary>
+    /// First half of <see cref="WriteDirect"/>, done while the transaction is still running: copies new pages into the
+    /// data file, and starts writing them to disk in the background. The transaction can then drop its copies and read
+    /// the pages from the file. Only for the exclusive writer: concurrent ones use the same page numbers.
+    /// </summary>
+    /// <param name="segment">Where the background flush of this transaction has got to.</param>
+    public void WriteEarly(List<(long Page, nint Ptr)> pages, long to, ref int segment)
+    {
+        CopyToData(pages, to);
         AfterFileStep?.Invoke(null);
-        // before the frame, whatever the SyncMode: a power loss could keep the frame and lose the pages
-        data.Flush(from, to);
-        AfterFileStep?.Invoke("data");
-        return true;
+        if (Spaces[(int)Space.Data].FlushAhead(ref segment, to) is not { } flush) return;
+        // one after the other. After an error the others do not run, and the commit fails: the operating system may
+        // report it only once
+        _earlyFlush = _earlyFlush.ContinueWith(before =>
+        {
+            before.GetAwaiter().GetResult();
+            EarlyFlushStarts?.Invoke();
+            flush();
+        }, CancellationToken.None, TaskContinuationOptions.DenyChildAttach, TaskScheduler.Default);
+    }
+
+    private void WaitEarlyFlush()
+    {
+        var running = _earlyFlush;
+        try
+        {
+            running.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            _earlyFlush = Task.CompletedTask;
+        }
     }
 
     /// <summary>True for a data page that no commit has used yet; <paramref name="high"/> is the last committed DataPageHigh.</summary>
@@ -427,13 +496,15 @@ internal sealed unsafe class Pager : IDisposable
     /// <see cref="WaitDurable"/> with <see cref="CommittedSeq"/>, preferably after releasing the gate so that
     /// concurrent commits can share the fsync.
     /// </summary>
-    public void Commit(List<(long Key, nint Ptr)> dirty)
+    /// <param name="dirty">The private pages.</param>
+    /// <param name="early">Range of the pages already written by <see cref="WriteEarly"/>, or (long.MaxValue, 0).</param>
+    public void Commit(List<(long Key, nint Ptr)> dirty, (long From, long To) early)
     {
         if (dirty.Count == 0) return;
         long seq = _committedSeq + 1;
         long high = ((Header*)Read(Space.Data, 0, long.MaxValue))->DataPageHigh;
         var logged = dirty;
-        bool direct = WriteDirect(dirty, high);
+        bool direct = WriteDirect(dirty, high, early);
         if (direct) logged = dirty.FindAll(d => !IsNew(d.Key, high));
         _wal?.Append(seq, logged, key => PreviousImage(key, high));
         AfterFileStep?.Invoke(null);
@@ -561,6 +632,7 @@ internal sealed unsafe class Pager : IDisposable
             Spaces[i].Flush();
             AfterFileStep?.Invoke(FileNames[i]);
         }
+        if (_wal.Invalidate()) AfterFileStep?.Invoke("wal");
         _wal.Truncate();
         AfterFileStep?.Invoke("wal");
     }
@@ -583,6 +655,7 @@ internal sealed unsafe class Pager : IDisposable
 
     public void Dispose()
     {
+        ((IAsyncResult)_earlyFlush).AsyncWaitHandle.WaitOne(); // of a transaction rolled back: its errors do not matter
         foreach (var key in _overlayKeys)
             for (var x = _overlay[(int)(key >> 56)].Get(key & PageMask); x != null; x = x.Older) Pages.Free(x.Ptr);
         _overlayKeys.Clear();
@@ -611,7 +684,79 @@ internal sealed unsafe class WriteTx
     {
         _pager = pager;
         _snapshot = snapshot;
+        Restart();
     }
+
+    // ------------------------------------------------------------------ early writes
+
+    /// <summary>
+    /// Data pages from here on can go to the file before the commit. They did not exist when the statement began (or the
+    /// transaction, outside statements): a rollback never needs their previous content.
+    /// </summary>
+    private long _earlyFrom;
+    /// <summary>First data page that no commit uses.</summary>
+    private long _newFrom;
+    /// <summary>Entries of the dirty list before this one have already been considered.</summary>
+    private int _considered;
+    private (long From, long To) _early;
+    private int _flushSegment;
+    /// <summary>Pages modified after they were written: indexes, bitmaps... They stay in memory from then on.</summary>
+    private readonly HashSet<long> _hot = new();
+
+    private long NextNewPage => ((Header*)Read(Space.Data, 0))->DataPageHigh;
+
+    private void Restart()
+    {
+        long high = _snapshot == long.MaxValue ? NextNewPage : 0;
+        _newFrom = _earlyFrom = high == 0 ? long.MaxValue : high;
+        _considered = 0;
+        _early = (long.MaxValue, 0);
+        _flushSegment = high == 0 ? 0 : SegmentedSpace.SegmentOf(high);
+        _hot.Clear();
+    }
+
+    /// <summary>
+    /// Moves the new pages to the data file when they are many, so that a big commit finds most of the work done and the
+    /// memory stays bounded. No pointer to a page may be in use: the private copies are freed.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteEarly()
+    {
+        if (_dirtyList.Count - _considered >= _pager.EarlyPages) WriteEarlySlow();
+    }
+
+    private void WriteEarlySlow()
+    {
+        var pages = new List<(long Page, nint Ptr)>();
+        long from = _early.From, to = _early.To;
+        for (int i = _considered; i < _dirtyList.Count; i++)
+        {
+            var (key, ptr) = _dirtyList[i];
+            if (!IsEarly(key)) continue;
+            pages.Add((key, ptr));
+            from = Math.Min(from, key);
+            to = Math.Max(to, key + 1);
+        }
+        if (pages.Count > 0)
+        {
+            _pager.WriteEarly(pages, to, ref _flushSegment);
+            _early = (from, to);
+            int kept = _considered;
+            for (int i = _considered; i < _dirtyList.Count; i++)
+                if (!IsEarly(_dirtyList[i].Key)) _dirtyList[kept++] = _dirtyList[i];
+            _dirtyList.RemoveRange(kept, _dirtyList.Count - kept);
+            foreach (var (page, ptr) in pages)
+            {
+                _dirty[(int)Space.Data].Set(page, 0);
+                Pages.Free((byte*)ptr);
+            }
+            _lastKey = -1;
+        }
+        _considered = _dirtyList.Count;
+    }
+
+    // the data space is 0: its keys are the page numbers
+    private bool IsEarly(long key) => key >> 56 == (long)Space.Data && key >= _earlyFrom && !_hot.Contains(key);
 
     public int DirtyCount => _dirtyList.Count;
 
@@ -650,6 +795,7 @@ internal sealed unsafe class WriteTx
         else
         {
             p = Pages.Alloc();
+            if (!fresh && s == Space.Data && page >= _newFrom) _hot.Add(page); // private again
             if (fresh) NativeMemory.Clear(p, Pages.Size);
             else Pages.Copy(_pager.Read(s, page, _snapshot), p);
             _dirty[(int)s].Set(page, (nint)p);
@@ -666,6 +812,10 @@ internal sealed unsafe class WriteTx
     public void BeginSavepoint()
     {
         ReleaseSavepoint();
+        // between statements only the whole transaction can be rolled back
+        _earlyFrom = _newFrom;
+        WriteEarly();
+        if (_newFrom != long.MaxValue) _earlyFrom = NextNewPage;
         _spBackup = new Dictionary<long, nint>();
         _spCreated = new HashSet<long>();
         _lastKey = -1;
@@ -695,6 +845,7 @@ internal sealed unsafe class WriteTx
                 else keep.Add((key, p));
             }
             _dirtyList = keep;
+            _considered = Math.Min(_considered, keep.Count);
         }
         foreach (var (key, b) in _spBackup)
         {
@@ -712,8 +863,9 @@ internal sealed unsafe class WriteTx
     public void Commit()
     {
         ReleaseSavepoint();
-        _pager.Commit(_dirtyList);
+        _pager.Commit(_dirtyList, _early);
         ResetDirty();
+        Restart();
     }
 
     public void Abort()
@@ -997,6 +1149,21 @@ internal sealed unsafe class Wal : IDisposable
             }
         }
         if (Volatile.Read(ref _end) > 0) RandomAccess.FlushToDisk(_file);
+    }
+
+    /// <summary>
+    /// Makes the frames unreadable, durably, by erasing the header of the first one. Must precede <see cref="Truncate"/>:
+    /// if a power loss left only some of the frames, the first ones would be replayed over the newer pages of the
+    /// checkpoint. False when there are none.
+    /// </summary>
+    public bool Invalidate()
+    {
+        if (RandomAccess.GetLength(_file) == 0) return false;
+        Span<byte> zeros = stackalloc byte[HeaderSize]; // in one sector: written completely or not at all
+        zeros.Clear();
+        RandomAccess.Write(_file, zeros, 0);
+        RandomAccess.FlushToDisk(_file);
+        return true;
     }
 
     public void Truncate()

@@ -1338,6 +1338,7 @@ internal sealed unsafe class StoreTx
     /// <param name="props">Encoded properties (<see cref="PropsEncoder"/>), empty when there are none.</param>
     public long CreateNode(int[]? labels, ReadOnlySpan<byte> props)
     {
+        W?.WriteEarly();
         long id = NewNodeId();
         labels = labels is { Length: > 0 } ? labels.Distinct().Order().ToArray() : null;
         var cat = Catalog;
@@ -1605,6 +1606,7 @@ internal sealed unsafe class StoreTx
     public long CreateRel(long src, long dst, int type, ReadOnlySpan<byte> props)
     {
         if (!NodeAlive(src) || !NodeAlive(dst)) throw new CypherRuntimeException("Cannot create a relationship to a deleted node");
+        W?.WriteEarly();
         long id = NewRelId();
         var h = HW;
         if (id >= h->RelHigh) h->RelHigh = id + 1;

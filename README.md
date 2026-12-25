@@ -115,7 +115,8 @@ Un database è una **directory**:
 - **Scrittura diretta** nei commit grandi (almeno 8 MB di pagine nuove, tipico degli import): le pagine mai usate prima vanno
   subito nel file dati, sincronizzate prima del frame del WAL che convalida il commit. Si scrivono una volta sola invece di
   due e non restano in memoria fino al checkpoint: un import da 600 MB in una transazione richiede circa metà del tempo o
-  meno, e un terzo della memoria.
+  meno, e un terzo della memoria. Ogni 16 MB partono già durante la transazione, così il commit trova quasi tutto su disco
+  (se la transazione viene annullata, il file resta più grande e lo spazio viene riusato).
 - **WAL a delta**: per ogni pagina si registrano solo gli intervalli di byte cambiati (o l'immagine intera se è cambiata
   più di metà pagina). I frame hanno CRC32C hardware su intestazione e corpo. In recovery una coda troncata o
   incoerente viene scartata. Il replay è

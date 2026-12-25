@@ -58,6 +58,7 @@ public sealed class PowerLossTests : IDisposable
     {
         var db = GraphDatabase.Open(path, options);
         db.Store.Pager.DirectPages = 8;
+        db.Store.Pager.EarlyPages = 16;
         return db;
     }
 
@@ -73,7 +74,7 @@ public sealed class PowerLossTests : IDisposable
     private static string Dump(GraphDatabase db)
     {
         var nodes = db.Execute("MATCH (n:A) RETURN n.k AS k, n.s AS s, n.v AS v ORDER BY k").Select(r => r.ToString()).ToList();
-        var keys = db.Execute("UNWIND range(0, 3000) AS k MATCH (n:A {k: k}) RETURN count(*)").Scalar<long>();
+        var keys = db.Execute("UNWIND range(0, 9000) AS k MATCH (n:A {k: k}) RETURN count(*)").Scalar<long>();
         Assert.Equal(nodes.Count, keys);
         var rels = db.Execute("MATCH (a:A)-[r:R]->(b) RETURN a.k, b.k, r.w ORDER BY a.k, b.k").Select(r => r.ToString());
         return string.Join("\n", nodes) + "|" + string.Join("\n", rels);
@@ -211,6 +212,7 @@ public sealed class PowerLossTests : IDisposable
         using (var db = Open(path, options))
         {
             db.Execute("CREATE CONSTRAINT FOR (a:A) REQUIRE a.k IS UNIQUE");
+            db.Store.Pager.EarlyPages = int.MaxValue; // everything at the commit
             db.Store.Pager.AfterFileStep = _ => throw new IOException("disk");
             for (int i = 0; i < 3; i++) Assert.Throws<IOException>(() => db.Execute(big, Params));
             db.Store.Pager.AfterFileStep = null;
@@ -230,6 +232,142 @@ public sealed class PowerLossTests : IDisposable
         new Random(1).NextBytes(bytes.AsSpan((int)high * Pages.Size));
         File.WriteAllBytes(data, bytes);
         using (var db = Open(path, options)) Assert.Equal(expected, Dump(db));
+    }
+
+    [Fact]
+    public void What_Is_Left_Of_The_Wal_After_A_Checkpoint_Is_Not_Replayed()
+    {
+        // the first commits without the last ones: replayed over the checkpoint, they would bring back old bytes
+        string expected;
+        byte[][]? files = null;
+        using (var db = GraphDatabase.Open(System.IO.Path.Combine(_dir, "db"), Normal))
+        {
+            db.Execute("CREATE CONSTRAINT FOR (a:A) REQUIRE a.k IS UNIQUE");
+            db.Execute("UNWIND range(0, 20) AS i CREATE (:A {k: i, v: 1})");
+            long first = db.Store.Pager.WalSize;
+            db.Execute("MATCH (a:A) WHERE a.k > 10 DELETE a");
+            db.Execute("MATCH (a:A) SET a.v = 2, a.s = 'more'");
+            expected = Dump(db);
+            byte[][]? before = null;
+            db.Store.Pager.AfterFileStep = _ =>
+            {
+                var now = Enumerable.Range(0, 4).Select(db.Store.Pager.FileImage).ToArray();
+                if (now[3].Length == 0 && files is null)
+                {
+                    files = now;
+                    files[3] = before![3];
+                    files[3].AsSpan((int)first).Clear();
+                }
+                before = now;
+            };
+            db.Checkpoint();
+            db.Store.Pager.AfterFileStep = null;
+        }
+        using (var db = GraphDatabase.Open(Write(files!), Normal)) Assert.Equal(expected, Dump(db));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void Rollbacks_With_Pages_Written_Early(int seed)
+    {
+        var rnd = new Random(seed);
+        var path = System.IO.Path.Combine(_dir, "db");
+        using var expected = GraphDatabase.OpenInMemory();
+        expected.Store.Pager.EarlyPages = int.MaxValue;
+        var db = Open(path, Normal);
+        db.Store.Pager.EarlyPages = 5;
+        try
+        {
+            foreach (var d in new[] { expected, db }) d.Execute("CREATE CONSTRAINT FOR (a:A) REQUIRE a.k IS UNIQUE");
+            int next = 0, early = 0, failed = 0;
+            for (int round = 0; round < 15; round++)
+            {
+                db.Store.Pager.AfterFileStep = durable => early += durable is null ? 1 : 0;
+                using (var a = expected.BeginTransaction())
+                using (var b = db.BeginTransaction())
+                {
+                    for (int i = rnd.Next(1, 6); i > 0; i--)
+                    {
+                        int from = next, to = next += rnd.Next(1, 100), some = rnd.Next(3, 12), size = rnd.Next(3) == 0 ? 9000 : 700;
+                        bool fails = rnd.Next(3) == 0;
+                        var p = new Dictionary<string, object?> { ["pad"] = new string((char)('a' + rnd.Next(26)), size), ["from"] = from, ["to"] = to, ["m"] = some };
+                        string q = rnd.Next(5) switch
+                        {
+                            0 => "MATCH (n:A) WHERE n.k % $m = 0 SET n.s = $pad + n.k, n.v = $m",
+                            1 => "MATCH (n:A) WHERE n.k % $m = 1 DETACH DELETE n",
+                            2 => "MATCH (x:A), (y:A) WHERE x.k % $m = 0 AND y.k = x.k + 1 CREATE (x)-[:R {w: $pad}]->(y)",
+                            _ => "UNWIND range($from, $to - 1) AS i CREATE (:A {k: i, s: $pad + i})",
+                        };
+                        // fails at the end, after everything has been written
+                        if (fails) q += " WITH count(*) AS c UNWIND [1, 0] AS z RETURN c / z";
+                        foreach (var tx in new[] { a, b })
+                            if (fails) Assert.ThrowsAny<GraphQLiteException>(() => tx.Execute(q, p));
+                            else tx.Execute(q, p);
+                        if (fails) failed++;
+                    }
+                    if (rnd.Next(4) != 0)
+                    {
+                        a.Commit();
+                        b.Commit();
+                    }
+                }
+                db.Store.Pager.AfterFileStep = null;
+                Assert.Equal(Dump(expected), Dump(db));
+                if (rnd.Next(4) != 0) continue;
+                if (rnd.Next(2) == 0) db.Checkpoint();
+                else db.SimulateCrash();
+                db.Dispose();
+                db = Open(path, Normal);
+                db.Store.Pager.EarlyPages = 5;
+                Assert.Equal(Dump(expected), Dump(db));
+            }
+            Assert.True(early > 25 && failed > 3, $"{early} {failed}");
+        }
+        finally
+        {
+            db.Dispose();
+        }
+    }
+
+    [Fact]
+    public void An_Error_Of_The_Early_Writes_Fails_The_Commit()
+    {
+        using var db = GraphDatabase.Open(System.IO.Path.Combine(_dir, "db"), Normal);
+        db.Store.Pager.EarlyPages = 64;
+        db.Store.Pager.EarlyFlushStarts = () => throw new IOException("disk");
+        const string big = "UNWIND range(1, 5000) AS i CREATE (:A {k: i, s: $pad + i})";
+        db.Execute("CREATE (:A {k: 0})");
+        Assert.Throws<IOException>(() => db.Execute(big, Params));
+        Assert.Equal(1L, db.Execute("MATCH (n) RETURN count(n)").Scalar<long>());
+        db.Store.Pager.EarlyFlushStarts = null;
+        db.Execute(big, Params);
+        Assert.Equal(5000L, db.Execute("MATCH (n:A) WHERE n.s = $pad + n.k RETURN count(n)", Params).Scalar<long>());
+    }
+
+    [Fact]
+    public void Concurrent_Transactions_Do_Not_Write_Early()
+    {
+        using var db = Open(System.IO.Path.Combine(_dir, "db"), Normal);
+        db.Execute("CREATE CONSTRAINT FOR (a:A) REQUIRE a.k IS UNIQUE");
+        const string many = "UNWIND range($from, $from + 199) AS i CREATE (:A {k: i, s: $pad + i})";
+        Dictionary<string, object?> From(int k) => new(Params) { ["from"] = k };
+        using var a = db.BeginConcurrentTransaction();
+        using var b = db.BeginConcurrentTransaction();
+        int steps = 0;
+        db.Store.Pager.AfterFileStep = _ => steps++;
+        a.Execute(many, From(0));
+        b.Execute(many, From(1000));
+        Assert.Equal(0, steps);
+        db.Execute(many, From(2000)); // the exclusive one writes the same page numbers while they are open
+        Assert.True(steps > 3);
+        db.Store.Pager.AfterFileStep = null;
+        Assert.Equal(200L, a.Execute("MATCH (n:A) WHERE n.k < 1000 AND n.s = $pad + n.k RETURN count(n)", Params).Scalar<long>());
+        a.Commit();
+        b.Commit();
+        Assert.Equal(600L, db.Execute("MATCH (n:A) WHERE n.s = $pad + n.k RETURN count(n)", Params).Scalar<long>());
     }
 
     [Fact]
