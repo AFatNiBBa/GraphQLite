@@ -23,5 +23,6 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
 ## Non da fare (già valutate)
 
 - Async oltre alle attese delle scritture e delle sorgenti asincrone (già fatte: `ExecuteAsync`, `StreamAsync`, `BeginTransactionAsync`, `CommitAsync`): letture, `Cursor.Next`, operatori restano sincroni. Il lavoro è CPU-bound su file mappati, i page fault non sono "awaitabili" e una macchina a stati per riga rallenterebbe il percorso caldo (anche Microsoft.Data.Sqlite ha `*Async` solo di facciata).
+- Libreria precompilata (ReadyToRun) per velocizzare il primo import: misurata, non cambia nulla (1M righe in memoria: 2,36 s contro 2,40 s), perché il codice caldo viene comunque ricompilato dal JIT. Aiuta solo le prime query piccole di un processo (60 → 22 ms in tutto) e triplica le DLL (0,5 → 1,6 MB): attiva per la shell, non per la libreria. Sul primo import rende di più `TieredPGO=0` nell'applicazione (2,36 → 2,04 s).
 - Neo4j embedded che non scala con i thread nel confronto: è un limite di Neo4j, non nostro.
 - Multi-processo sullo stesso database: scelta voluta (vedi `CLAUDE.md`).

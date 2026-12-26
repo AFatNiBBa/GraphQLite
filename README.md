@@ -42,7 +42,7 @@ using (var cursor = db.Stream("MATCH (p:Person) RETURN p.name AS name"))  // rig
 | `src/GraphQLite.Core` | il modello dei valori condiviso da parser e motore: `Value`, tipi temporali, nodi / relazioni / percorsi, eccezioni |
 | `src/GraphQLite.Server` | server **Bolt** (`bolt://` / `neo4j://`) da avviare su una directory del database |
 | `tests/GraphQLite.Tests` | test xUnit: semantica Cypher, persistenza, crash recovery, concorrenza, nuove funzionalità, server Bolt con il driver ufficiale Neo4j |
-| `tools/GraphQLite.Shell` | shell interattiva stile `sqlite3` (`dotnet run --project tools/GraphQLite.Shell -- mydb`) |
+| `tools/GraphQLite.Shell` | shell interattiva stile `sqlite3` (`dotnet run --project tools/GraphQLite.Shell -- mydb`). Precompilata, per comandi `-c` più rapidi: `dotnet publish tools/GraphQLite.Shell -c Release -r win-x64 --self-contained false` |
 | `tools/GraphQLite.Bench` | benchmark (`dotnet run -c Release --project tools/GraphQLite.Bench -- 200000 5 [directory]`) |
 | `tools/GraphQLite.Compare` | confronto con Neo4j sulle stesse query: GraphQLite in-process, qualsiasi server Bolt, e (in `neo4j-embedded/`) Neo4j embedded in Java |
 

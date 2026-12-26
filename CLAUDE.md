@@ -15,7 +15,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 - `dotnet build GraphQLite.slnx -c Release` (deve restare a 0 warning)
 - `dotnet test GraphQLite.slnx -c Release`
 - `dotnet run -c Release --project tools/GraphQLite.Bench -- 200000 5 [directory]` → benchmark (senza directory: in memoria)
-- `dotnet run --project tools/GraphQLite.Shell -- mydb` → REPL stile `sqlite3` (`-c "query"` per una sola query)
+- `dotnet run --project tools/GraphQLite.Shell -- mydb` → REPL stile `sqlite3` (`-c "query"` per una sola query). Pubblicata con `-r <rid>` è precompilata (ReadyToRun): un comando `-c` passa da ~160 a ~110 ms
 - `dotnet run -c Release --project src/GraphQLite.Server -- mydb [--port 7687] [--user u --password p]` → server Bolt
 - Profiling: `dotnet-trace` (tool globale, in `%USERPROFILE%\.dotnet\tools`, non sempre nel PATH: `dotnet tool install -g dotnet-trace` se manca); formato speedscope analizzabile con uno script PowerShell che somma tempo self/inclusivo per frame. Nel formato speedscope il tempo self finisce nello pseudo-frame `CPU_TIME`: va attribuito al frame sottostante. I thread worker dei `Parallel.For` non hanno i frame del chiamante nello stack
 - Il benchmark esegue le query analitiche 5 volte e tiene la migliore, ma non arrivano al tier-1 del JIT: per misure stabili su una singola query serve un harness che la ripeta per secondi
