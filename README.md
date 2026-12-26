@@ -387,8 +387,8 @@ db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } I
 - **Lettura su un altro thread:** con `["righe"] = Righe().ReadAhead()` la sorgente (sincrona o asincrona) viene letta
   su un altro thread, e le righe convertite su altri ancora, mentre la query scrive quelle precedenti. Conviene per gli
   import di righe larghe, o quando produrre una riga costa (parsing di un file, lettura da un altro database): un
-  milione di righe da 60 proprietà passa da circa 3,8 a 1,8 s. Restituisce un `IAsyncEnumerable`, quindi si usa con
-  `ExecuteAsync`.
+  milione di righe da 60 proprietà passa da circa 3,8 a 1,8 s (2,7 s se è il primo caricamento del
+  processo, che paga la compilazione JIT). Restituisce un `IAsyncEnumerable`, quindi si usa con `ExecuteAsync`.
   - Ogni riga deve essere un oggetto nuovo, da non modificare dopo averlo consegnato (comprese le liste e le mappe che
     contiene): riempire sempre lo stesso dizionario salverebbe dati sbagliati **senza nessun errore**. Senza
     `ReadAhead` è permesso.
