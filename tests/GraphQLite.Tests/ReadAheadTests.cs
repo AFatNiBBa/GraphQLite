@@ -139,19 +139,75 @@ public class ReadAheadTests : IDisposable
         Assert.Equal(1L, (await _db.ExecuteAsync("UNWIND $rows AS r RETURN r LIMIT 1", P(Stuck().ReadAhead()))).Scalar<long>());
     }
 
-    [Fact]
-    public void The_Source_Can_Fill_The_Same_Dictionary_Again()
+    /// <summary>A row whose conversion runs the code of the test.</summary>
+    private static IEnumerable<object?> Lazy(Func<int> value)
     {
-        static IEnumerable<object?> Rows()
+        yield return value();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_Error_Of_A_Conversion_Follows_The_Elements_Before_It(bool async)
+    {
+        IEnumerable<object?> Rows()
         {
-            var row = new Dictionary<string, object?>();
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < 1000; i++) yield return i == 135 ? new() { ["i"] = new object() } : Row(i);
+        }
+        async IAsyncEnumerable<object?> RowsAsync()
+        {
+            foreach (var row in Rows())
             {
-                row["i"] = i;
+                await Task.Yield();
                 yield return row;
             }
         }
-        _db.Execute(Import, P(Rows().ReadAhead().ToBlockingEnumerable()));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await _db.ExecuteAsync(
+            "UNWIND $rows AS r CALL { WITH r CREATE (:X {i: r.i}) } IN TRANSACTIONS OF 10 ROWS",
+            P(async ? RowsAsync().ReadAhead() : Rows().ReadAhead())));
+        Assert.Equal(130L, _db.NodeCount);
+    }
+
+    [Fact]
+    public async Task Blocks_Converted_Out_Of_Order_Are_Delivered_In_Order()
+    {
+        // the first element of every other block is slow
+        IEnumerable<object?> Rows() => Enumerable.Range(0, 2000).Select(i => (object?)Lazy(() =>
+        {
+            if (i % 128 == 0) Thread.Sleep(2);
+            return i;
+        }));
+        var result = await _db.ExecuteAsync("UNWIND $rows AS r RETURN r[0] AS i", P(Rows().ReadAhead()));
+        Assert.Equal(Enumerable.Range(0, 2000).Select(i => (long)i), result.Select(r => r.Get<long>(0)));
+    }
+
+    [Fact]
+    public async Task No_Conversion_Is_Running_When_The_Query_Is_Closed()
+    {
+        for (int round = 0; round < 10; round++)
+        {
+            bool closed = false;
+            int late = 0;
+            IEnumerable<object?> Rows() => Enumerable.Range(0, int.MaxValue).Select(i => (object?)Lazy(() =>
+            {
+                if (i >= 64 && i % 16 == 15) Thread.Sleep(1); // the first block is ready before the others
+                if (Volatile.Read(ref closed)) Interlocked.Increment(ref late);
+                return i;
+            }));
+            await using (var c = await _db.StreamAsync("UNWIND $rows AS r RETURN r", P(Rows().ReadAhead())))
+            {
+                Assert.True(await c.MoveNextAsync());
+            }
+            Volatile.Write(ref closed, true);
+            await Task.Delay(50); // longer than a pause of the conversion
+            Assert.Equal(0, Volatile.Read(ref late));
+        }
+    }
+
+    [Fact]
+    public void Works_With_A_Synchronous_Query()
+    {
+        _db.Execute(Import, P(Items(1000).ReadAhead().ToBlockingEnumerable()));
         Assert.Equal(499500L, _db.Execute("MATCH (x:X) RETURN sum(DISTINCT x.i)").Scalar<long>());
     }
 

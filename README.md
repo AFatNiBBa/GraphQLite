@@ -385,9 +385,13 @@ db.Execute("UNWIND $righe AS r CALL { WITH r CREATE (:Person {name: r.nome}) } I
   `CancellationToken` della query arriva anche alla sorgente. I metodi sincroni lo rifiutano: per bloccare il thread
   di proposito si passa `.ToBlockingEnumerable()`.
 - **Lettura su un altro thread:** con `["righe"] = Righe().ReadAhead()` la sorgente (sincrona o asincrona) viene letta
-  e convertita su un altro thread mentre la query scrive le righe precedenti. Conviene quando produrre una riga costa
-  (parsing di un file, lettura da un altro database): su 617.740 righe da ~60 valori l'import passa da 9,5 a 7,0 s
-  (mediana di 3 giri). Restituisce un `IAsyncEnumerable`, quindi si usa con `ExecuteAsync`.
+  su un altro thread, e le righe convertite su altri ancora, mentre la query scrive quelle precedenti. Conviene per gli
+  import di righe larghe, o quando produrre una riga costa (parsing di un file, lettura da un altro database): un
+  milione di righe da 60 proprietà passa da circa 3,8 a 1,8 s. Restituisce un `IAsyncEnumerable`, quindi si usa con
+  `ExecuteAsync`.
+  - Ogni riga deve essere un oggetto nuovo, da non modificare dopo averlo consegnato (comprese le liste e le mappe che
+    contiene): riempire sempre lo stesso dizionario salverebbe dati sbagliati **senza nessun errore**. Senza
+    `ReadAhead` è permesso.
   - Il buffer è piccolo (poche centinaia di righe) e la sorgente viene sempre chiusa prima che la query finisca. Può
     però leggere qualche riga in più di quelle usate, per esempio con `LIMIT`.
   - Una sorgente sincrona consegna le righe a gruppi di 64: per un flusso lento, da vedere riga per riga, passarla

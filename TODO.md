@@ -9,8 +9,7 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - scan di relazioni senza nodo di partenza (es. `MATCH ()-[r:T]->() RETURN ...`): servirebbe un `IPartitionedScan` sullo spazio degli id delle relazioni;
   - sottoquery `CALL { }` e rami interni non raggiungibili con `WithInput`;
   - `LIMIT` senza `ORDER BY` (lo scan sequenziale si ferma dopo poche righe: si potrebbe partire sequenziali e passare al gather solo oltre una soglia di righe consumate).
-- **Conversione delle righe di un import sui worker.** In un caricamento da 1M righe × 60 proprietà circa 1,3 s su 3,7 sono la conversione dei dizionari del chiamante in `Value`, su un solo thread. Si potrebbe codificare il blob direttamente dal dizionario originale nei thread di `EncodeAheadOp`. Attenzione: il chiamante potrebbe riusare o modificare il dizionario dopo averlo consegnato (oggi è permesso). Nel frattempo `ReadAhead()` toglie circa il 20%.
-- **Import da più sorgenti in parallelo.** Come le 8 connessioni di SQL Server: più flussi letti e codificati insieme, con un solo thread che scrive. Richiede un'aggiunta all'API.
+- **Import da più sorgenti in parallelo.** Più flussi letti e convertiti insieme, con un solo thread che scrive. Richiede un'aggiunta all'API. Prototipo: 1,6 s con 4 sorgenti, 2,0 s con 8 (GC); `ReadAhead()` con una sola sorgente fa 1,8 s, quindi conviene solo se è la lettura della sorgente a essere lenta.
 - **Letture parallele nelle scritture senza barriera.** `MATCH (n:N) WHERE ... SET n.x = ...` che tocca una sola entità non ha `Eager`, quindi legge e scrive riga per riga su un thread. Con un filtro molto selettivo converrebbe aggiungere una barriera apposta per leggere in parallelo, ma se le righe sono tante finiscono tutte in memoria: servirebbe una stima della selettività, o un limite oltre il quale tornare sequenziali.
 
 ## Funzionalità
