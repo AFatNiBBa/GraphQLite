@@ -64,6 +64,7 @@ internal static unsafe class Addon
         Export("end"u8, &End);
         Export("stream"u8, &Stream);
         Export("next"u8, &Next);
+        Export("backup"u8, &Backup);
         Export("close"u8, &Close);
         return exports;
 
@@ -303,6 +304,11 @@ internal static unsafe class Addon
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static nint Next(nint napi, nint info) => Call(napi, info, static (env, a) =>
         Promise(env, a.Napi, env.Get<StreamSession>(a.Int(0)).NextAsync(a.Int(1)), keepWriter: true));
+
+    /// <summary>backup(database, directory)</summary>
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static nint Backup(nint napi, nint info) => Call(napi, info, static (env, a) =>
+        Promise(env, a.Napi, env.Get<DatabaseSession>(a.Int(0)).BackupAsync(a.String(1) ?? throw new ArgumentException("The directory must be a string"))));
 
     /// <summary>close(database): interrupts what is running and rolls back the open transactions</summary>
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]

@@ -90,6 +90,23 @@ internal sealed class DatabaseSession(GraphDatabase db) : Session(null)
         });
     }
 
+    public Task<ResultWriter?> BackupAsync(string directory)
+    {
+        Interlocked.Increment(ref Running);
+        return Task.Run(ResultWriter? () =>
+        {
+            try
+            {
+                Db.Backup(directory, Closing.Token);
+                return null;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref Running);
+            }
+        });
+    }
+
     public override void Close()
     {
         Closing.Cancel();

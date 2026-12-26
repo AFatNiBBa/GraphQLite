@@ -15,6 +15,7 @@ for await (const row of db.stream("MATCH (p:Person) RETURN p.name AS name")) con
 await db.transaction(async tx => {
     await tx.run("CREATE (:Person {name: $name})", { name: "Alan" });
 });                                                 // commit alla fine, rollback se fallisce
+await db.backup("copia");                           // a database aperto, in una directory nuova
 db.close();
 ```
 

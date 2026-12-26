@@ -50,9 +50,28 @@ internal static class Procedures
             return [[Value.FromInt(s.NodeCount), Value.FromInt(s.RelCount), Value.FromInt(s.Labels.Count), Value.FromInt(s.RelTypes.Count),
                 Value.FromInt(s.PropKeys.Count), Value.FromInt(s.DataPages)]];
         });
+        Add("db.backup", ["path", "bytes"], (ctx, args) => [Backup(ctx, args)]);
         Add("db.schema.visualization", ["nodes", "relationships"], (ctx, _) => [SchemaVisualization(ctx)]);
         Add("dbms.components", ["name", "versions", "edition"], (ctx, _) =>
             [[Value.FromString("GraphQLite"), Value.FromList([Value.FromString(typeof(Procedures).Assembly.GetName().Version?.ToString() ?? "0")]), Value.FromString("embedded")]]);
+    }
+
+    /// <summary>Copies the snapshot of this transaction to <c>name</c>, inside the directory chosen by who opened the database.</summary>
+    private static Value[] Backup(ExecContext ctx, Value[] args)
+    {
+        if (ctx.Options.BackupDirectory is not { } root)
+            throw new CypherRuntimeException("db.backup is disabled: open the database with a BackupDirectory (--backups for the server)");
+        if (args.Length != 1 || args[0].Kind != ValueKind.String) throw new CypherRuntimeException("db.backup expects the name of the backup");
+        if (ctx.Store.IsWriter) throw new CypherRuntimeException("db.backup needs a read-only transaction");
+        var name = args[0].AsString();
+        root = Path.GetFullPath(root);
+        // a plain name: it must not get out of the directory
+        if (name.IndexOfAny(['/', '\\', ':']) >= 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            Path.GetDirectoryName(Path.GetFullPath(Path.Combine(root, name))) != Path.TrimEndingDirectorySeparator(root))
+            throw new CypherRuntimeException($"Invalid backup name '{name}'");
+        var path = Path.Combine(root, name);
+        long bytes = Storage.Backup.Write(ctx.Store, path, ctx.Cancellation);
+        return [Value.FromString(path), Value.FromInt(bytes)];
     }
 
     /// <summary>

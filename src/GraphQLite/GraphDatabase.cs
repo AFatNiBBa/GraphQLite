@@ -34,6 +34,12 @@ public sealed class DatabaseOptions
     /// <summary>Allows LOAD CSV FROM 'http(s)://...'.</summary>
     public bool AllowRemoteCsv { get; init; }
 
+    /// <summary>
+    /// If set, <c>CALL db.backup('name')</c> writes a backup to a new directory with that name inside this one. Otherwise
+    /// the procedure is disabled: whoever can run queries could fill the disk.
+    /// </summary>
+    public string? BackupDirectory { get; init; }
+
     /// <summary>Maximum threads used by one read-only query (parallel aggregation over large scans); 1 disables it.</summary>
     public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 }
@@ -284,6 +290,20 @@ public sealed class GraphDatabase : IDisposable
         {
             WriterGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Copies the database, as it is now, to a new directory that can be opened like any other. Reads and writes go on
+    /// meanwhile, and are not part of the copy; like any long read, it only delays the checkpoints. It also saves an
+    /// in-memory database. The directory appears when the copy is complete: until then its name ends with <c>.partial</c>.
+    /// </summary>
+    public void Backup(string directory, CancellationToken cancellationToken = default) => Backup(directory, cancellationToken, null);
+
+    internal void Backup(string directory, CancellationToken cancellationToken, Action? afterBlock, int blockPages = 256)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        using var tx = BeginReadTransaction();
+        Storage.Backup.Write(tx.Store, directory, cancellationToken, afterBlock, blockPages);
     }
 
     /// <summary>Caller holds the writer gate and has no uncommitted pages.</summary>

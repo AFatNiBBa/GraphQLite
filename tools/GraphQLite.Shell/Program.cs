@@ -87,6 +87,7 @@ bool Command(string cmd)
                 :clear                              remove all parameters
                 :stats                              node / relationship counts
                 :checkpoint                         write a snapshot and truncate the WAL
+                :backup <directory>                 copy the database to a new directory
                 :quit                               exit
                 EXPLAIN <query>;                    show the execution plan
                 """);
@@ -111,6 +112,15 @@ bool Command(string cmd)
         case ":checkpoint":
             db.Checkpoint();
             Console.WriteLine("checkpoint done");
+            return true;
+        case ":backup" when parts.Length > 1:
+            try
+            {
+                var target = cmd[":backup".Length..].Trim();
+                db.Backup(target);
+                Console.WriteLine($"backup written to {Path.GetFullPath(target)}");
+            }
+            catch (Exception ex) when (ex is GraphQLiteException or IOException or UnauthorizedAccessException) { Console.WriteLine(ex.Message); }
             return true;
         default:
             Console.WriteLine("Unknown command, type :help");

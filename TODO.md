@@ -15,7 +15,7 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
 ## Funzionalità
 
 - **PITR (tornare a un momento preciso).** Richiesta dell'utente, per il futuro. Oggi il `wal` serve solo al recupero dopo un crash e si svuota a ogni checkpoint. Servono:
-  - una copia di base fatta a database aperto (oggi si può solo copiare la cartella a database chiuso); è utile anche da sola come backup;
+  - ~~una copia di base fatta a database aperto~~: fatta (`db.Backup`); deve però salvare il numero dell'ultimo commit che contiene, per sapere da dove riprendere i frame;
   - l'archivio dei frame del WAL prima che il checkpoint li elimini, con la data di ogni commit (oggi il frame ha solo il numero di sequenza);
   - le pagine delle scritture dirette (commit grandi), che non passano dal WAL: vanno archiviate a parte, oppure con l'archivio attivo si rinuncia alla scrittura diretta;
   - il ripristino: copia di base più i frame fino al momento scelto. Con l'archivio spento non deve costare nulla.

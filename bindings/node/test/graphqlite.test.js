@@ -186,6 +186,22 @@ test("a database on disk is closed with the process", () => {
     }
 });
 
+test("backup", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "graphqlite-node-"));
+    try {
+        const db = new Database(":memory:");
+        db.runSync("UNWIND range(1, 1000) AS i CREATE (:A {i: i})");
+        await Promise.all([db.backup(path.join(dir, "copy")), db.run("CREATE (:B)")]);
+        await assert.rejects(db.backup(path.join(dir, "copy")), /already exists/);
+        db.close();
+        const copy = new Database(path.join(dir, "copy"));
+        assert.equal(copy.runSync("MATCH (n:A) RETURN sum(n.i) AS s")[0].s, 500500);
+        copy.close();
+    } finally {
+        fs.rmSync(dir, { recursive: true });
+    }
+});
+
 test("closing with operations in progress", async () => {
     const db = new Database(":memory:");
     const tx = await db.begin();

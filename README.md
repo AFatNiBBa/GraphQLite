@@ -111,6 +111,11 @@ Un database è una **directory**:
   modo sincrono, perché sono lavoro di CPU su file mappati in memoria: per questo non esistono versioni async delle
   letture, e `ExecuteAsync` di una query di sola lettura completa subito, a meno che non legga una sorgente asincrona (vedi
   *Flussi in ingresso*).
+- **Backup a database aperto:** `db.Backup("copia")` copia il database com'è in quel momento in una directory nuova, che si
+  apre come qualunque altra. Intanto si continua a leggere e scrivere (1 GB in circa 2 s, con le scritture rallentate del
+  15-35%). Funziona anche per salvare un database in memoria. Una copia interrotta resta una directory `.partial`, mai
+  scambiabile per una buona. Dalla shell è `:backup copia`; dal server `CALL db.backup('nome')`, solo se avviato con
+  `--backups directory` (nella libreria `BackupDirectory`).
 - Il **checkpoint** (automatico oltre `CheckpointThresholdBytes`, 256 MB, oppure con `db.Checkpoint()`) copia le versioni più
   recenti nei file mappati, li sincronizza su disco e tronca il WAL. Esclude i lettori solo per il tempo della copia in
   memoria.
@@ -150,6 +155,7 @@ dotnet run -c Release --project src/GraphQLite.Server -- mydb --tls-self-signed
 |---|---|
 | `--host` | indirizzo di ascolto (default `127.0.0.1`; `0.0.0.0` per tutte le interfacce) |
 | `--port` | porta (default 7687) |
+| `--backups` | directory in cui `CALL db.backup('nome')` può creare le copie (default: procedura disattivata) |
 | `--user` / `--password` | autenticazione basic obbligatoria (default: nessuna autenticazione) |
 | `--database` | nome del database esposto (default `neo4j`) |
 | `--advertised` | indirizzo restituito nelle tabelle di routing di `neo4j://` |

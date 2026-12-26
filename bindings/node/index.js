@@ -435,6 +435,7 @@ class Database {
         return res;
     }
 
+    async backup(directory) { await native.backup(this.#id, directory); }
     close() { native.close(this.#id); }
     [Symbol.dispose ?? Symbol.for("dispose")]() { this.close(); }
 }

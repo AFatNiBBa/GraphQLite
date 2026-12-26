@@ -82,6 +82,8 @@ export class Database implements Runner {
     /** Commits when `work` ends, rolls back when it fails. */
     transaction<T>(work: (tx: Transaction) => Promise<T> | T, mode?: Mode): Promise<T>;
     transactionSync<T>(work: (tx: Transaction) => T, mode?: Mode): T;
+    /** Copies the database, as it is now, to a new directory; reads and writes go on meanwhile. */
+    backup(directory: string): Promise<void>;
     /** Interrupts what is running and rolls back the open transactions. Done automatically when the process ends. */
     close(): void;
     [Symbol.dispose](): void;

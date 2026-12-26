@@ -16,6 +16,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
           --database <name>       database name exposed to clients (default neo4j)
           --advertised <host:port> address returned in routing tables for neo4j:// URIs
           --sync off|normal|full  commit durability (default normal)
+          --backups <directory>   allow CALL db.backup('name'), which copies the database to a new directory in there
           --tls-cert <file>       enable TLS (bolt+s://, neo4j+s://, wss://) with this certificate:
                                   .pfx/.p12, or PEM (with --tls-key, or key in the same file)
           --tls-key <file>        PEM private key of --tls-cert
@@ -51,7 +52,7 @@ if (selfSigned && Opt("--tls-cert") != null)
     return 1;
 }
 
-using var db = GraphDatabase.Open(path, new DatabaseOptions { Sync = sync });
+using var db = GraphDatabase.Open(path, new DatabaseOptions { Sync = sync, BackupDirectory = Opt("--backups") });
 System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null;
 if (Opt("--tls-cert") is { } certPath) certificate = TlsCertificates.Load(certPath, Opt("--tls-key"), Opt("--tls-password"));
 else if (selfSigned)
