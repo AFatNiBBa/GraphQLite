@@ -9,6 +9,7 @@ TestResults/
 # GraphQLite
 .data/
 tools/GraphQLite.Compare/neo4j-embedded/out/
+bindings/node/prebuilds/
 *.gdb
 *.gdb-wal
 *.gdb-tmp

@@ -73,6 +73,8 @@ internal sealed class EntityProps(PropsShape shape, Value[] values) : IReadOnlyD
 {
     public static readonly EntityProps Empty = new(new PropsShape([], []), []);
 
+    internal PropsShape Shape => shape;
+    internal ReadOnlySpan<Value> Items => values;
     public int Count => values.Length;
     // wrapped: the array of the names belongs to other entities too
     public IEnumerable<string> Keys => new ReadOnlyCollection<string>(shape.Names);

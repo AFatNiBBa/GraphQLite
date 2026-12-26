@@ -24,6 +24,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="GraphQLite.Tests" />
     <InternalsVisibleTo Include="GraphQLite.Server" />
+    <InternalsVisibleTo Include="GraphQLite.NodeJs" />
   </ItemGroup>
 
 </Project>

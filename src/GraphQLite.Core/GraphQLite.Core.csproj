@@ -20,6 +20,7 @@
     <InternalsVisibleTo Include="GraphQLite" />
     <InternalsVisibleTo Include="GraphQLite.Cypher" />
     <InternalsVisibleTo Include="GraphQLite.Server" />
+    <InternalsVisibleTo Include="GraphQLite.NodeJs" />
     <InternalsVisibleTo Include="GraphQLite.Tests" />
   </ItemGroup>
 

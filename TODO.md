@@ -20,6 +20,8 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - le pagine delle scritture dirette (commit grandi), che non passano dal WAL: vanno archiviate a parte, oppure con l'archivio attivo si rinuncia alla scrittura diretta;
   - il ripristino: copia di base più i frame fino al momento scelto. Con l'archivio spento non deve costare nulla.
 
+- **Pacchetto Node: da prototipo a pubblicabile.** `bindings/node` funziona su Windows x64. Mancano: compilazione e prova su Linux e macOS (anche ARM), pubblicazione su npm con una DLL per sistema, valori temporali con fuso orario e precisione completa, annullamento di una query (`AbortSignal`), opzioni del database, un metodo per importare da un iterabile a blocchi.
+
 ## Non da fare (già valutate)
 
 - Async oltre alle attese delle scritture e delle sorgenti asincrone (già fatte: `ExecuteAsync`, `StreamAsync`, `BeginTransactionAsync`, `CommitAsync`): letture, `Cursor.Next`, operatori restano sincroni. Il lavoro è CPU-bound su file mappati, i page fault non sono "awaitabili" e una macchina a stati per riga rallenterebbe il percorso caldo (anche Microsoft.Data.Sqlite ha `*Async` solo di facciata).

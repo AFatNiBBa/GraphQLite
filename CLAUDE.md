@@ -17,6 +17,7 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 - `dotnet run -c Release --project tools/GraphQLite.Bench -- 200000 5 [directory]` → benchmark (senza directory: in memoria)
 - `dotnet run --project tools/GraphQLite.Shell -- mydb` → REPL stile `sqlite3` (`-c "query"` per una sola query). Pubblicata con `-r <rid>` è precompilata (ReadyToRun): un comando `-c` passa da ~160 a ~110 ms
 - `dotnet run -c Release --project src/GraphQLite.Server -- mydb [--port 7687] [--user u --password p]` → server Bolt
+- `node build.js` in `bindings/node` → compila la libreria nativa per Node in `prebuilds/` (ignorata da git); poi `node --test` e `node bench.js [righe] [directory]`
 - Profiling: `dotnet-trace` (tool globale, in `%USERPROFILE%\.dotnet\tools`, non sempre nel PATH: `dotnet tool install -g dotnet-trace` se manca); formato speedscope analizzabile con uno script PowerShell che somma tempo self/inclusivo per frame. Nel formato speedscope il tempo self finisce nello pseudo-frame `CPU_TIME`: va attribuito al frame sottostante. I thread worker dei `Parallel.For` non hanno i frame del chiamante nello stack
 - Il benchmark esegue le query analitiche 5 volte e tiene la migliore, ma non arrivano al tier-1 del JIT: per misure stabili su una singola query serve un harness che la ripeta per secondi
 
@@ -36,6 +37,11 @@ Il progetto si chiamava **GraphDb** (rinominato in GraphQLite su richiesta dell'
 - `GraphDatabase.cs` (apertura, opzioni, cache dei piani, checkpoint), `Transaction.cs`, `QueryResult.cs`
 - `GraphDatabase.cs` / `Transaction.cs` / `QueryCursor.cs`: `Execute` materializza passando da `QueryCursor` (streaming); `StatementLog` registra le query delle transazioni concorrenti
 - `src/GraphQLite.Server/Bolt`: server Bolt 4.4 / 5.0–5.4 (`PackStream`, `BoltValues` per la conversione dei valori, `BoltConnection` con la macchina a stati, `BoltServer`, `Transport` che riconosce TLS / Bolt / WebSocket / HTTP sulla stessa porta, `SystemQueries` per le query del database `system` usate da Neo4j Browser, `TlsCertificates`); `Program.cs` è la CLI. Accede agli internal della libreria (`InternalsVisibleTo`)
+- `src/GraphQLite.NodeJs` + `bindings/node` (prototipo): addon Node-API scritto in C# e compilato con Native AOT, senza codice C (le funzioni `napi_*` si importano dal programma che ospita la DLL). Il namespace non può essere `GraphQLite.Node`: collide con la classe `Node`
+  - righe e parametri passano come blocchi binari (`ResultWriter` ↔ `decode`, `encode` ↔ `ParamReader`; i tag sono duplicati in `index.js`): una chiamata per molte righe, e i caratteri di un blocco diventano una sola stringa JS da cui si ritagliano le altre
+  - il thread JS non deve mai aspettare qualcosa che solo lui può finire: `ThrowIfWritersBlocked` rifiuta una scrittura sincrona con una transazione o uno stream di scrittura aperti
+  - le operazioni asincrone di una transazione si accodano sul thread JS (`Session.Queue`), così l'ordine è quello delle chiamate
+  - il Server GC in Node peggiora gli import (da 1,3 a 3 volte): non usarlo
 
 ## Architettura (da sapere prima di toccare lo storage)
 - Un database è una **directory** con `data`, `nodes`, `rels` (pagine da 8 KB) e `wal`. `GraphDatabase.OpenInMemory()` usa segmenti di memoria nativa al posto dei file
