@@ -20,6 +20,7 @@ Proposte di miglioramento emerse durante il lavoro e non ancora fatte. Prima di 
   - le pagine delle scritture dirette (commit grandi), che non passano dal WAL: vanno archiviate a parte, oppure con l'archivio attivo si rinuncia alla scrittura diretta;
   - il ripristino: copia di base più i frame fino al momento scelto. Con l'archivio spento non deve costare nulla.
 
+- **Compilazione e test automatici su GitHub** per Windows, Linux e macOS, a ogni push. Finora motore e pacchetto Node sono stati provati solo su Windows, e la scrittura su disco dipende dal sistema. Indispensabile per il pacchetto Node, che va compilato su ogni sistema.
 - **Pacchetto Node: da prototipo a pubblicabile.** `bindings/node` funziona su Windows x64. Mancano: compilazione e prova su Linux e macOS (anche ARM), pubblicazione su npm con una DLL per sistema, valori temporali con fuso orario e precisione completa, annullamento di una query (`AbortSignal`), opzioni del database, un metodo per importare da un iterabile a blocchi.
 
 ## Non da fare (già valutate)
